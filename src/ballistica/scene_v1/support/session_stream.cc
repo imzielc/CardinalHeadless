@@ -39,7 +39,8 @@
 
 namespace ballistica::scene_v1 {
 
-SessionStream::SessionStream(HostSession* host_session, bool save_replay)
+SessionStream::SessionStream(HostSession* host_session, bool save_replay,
+                             bool register_as_default_controller)
     : app_mode_{classic::ClassicAppMode::GetActiveOrThrow()},
       host_session_{host_session} {
   protocol_ = app_mode_->host_protocol_version();
@@ -72,8 +73,11 @@ SessionStream::SessionStream(HostSession* host_session, bool save_replay)
   // take responsibility for feeding all clients to this device.
   if (host_session_) {
     stats_enabled_ = getenv("BA_STREAM_STATS") != nullptr;
-    auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-    appmode->connections()->RegisterClientController(this);
+    if (register_as_default_controller) {
+      auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+      appmode->connections()->RegisterClientController(this);
+      registered_as_default_controller_ = true;
+    }
   }
 }
 
@@ -99,8 +103,11 @@ SessionStream::~SessionStream() {
 
   // If we're wired to the host-session, go ahead and release clients.
   if (host_session_) {
-    if (auto* appmode = classic::ClassicAppMode::GetActiveOrWarn()) {
-      appmode->connections()->UnregisterClientController(this);
+    if (registered_as_default_controller_) {
+      if (auto* appmode = classic::ClassicAppMode::GetActiveOrWarn()) {
+        appmode->connections()->UnregisterClientController(this);
+      }
+      registered_as_default_controller_ = false;
     }
 
     // Also, in the host-session case, make sure everything cleaned itself up.
@@ -858,7 +865,8 @@ void SessionStream::AddMessageToReplay(const std::vector<uint8_t>& message) {
   replay_writer_->PushAddMessageToReplayCall(message);
 }
 
-void SessionStream::SendPhysicsCorrection(bool blend) {
+void SessionStream::SendPhysicsCorrection(bool blend,
+                                          ConnectionToClient* only_client) {
   assert(host_session_);
 
   std::vector<std::vector<uint8_t>> messages;
@@ -875,12 +883,21 @@ void SessionStream::SendPhysicsCorrection(bool blend) {
       stats_correction_bytes_ += static_cast<int64_t>(message.size());
       stats_correction_messages_++;
     }
-    for (auto& connections_to_client : connections_to_clients_) {
+    if (only_client) {
       if (!reliable_corrections_
-          && (*connections_to_client).PeerSupportsUnreliableParts()) {
-        (*connections_to_client).SendUnreliableMessage(message);
+          && only_client->PeerSupportsUnreliableParts()) {
+        only_client->SendUnreliableMessage(message);
       } else {
-        (*connections_to_client).SendReliableMessage(message);
+        only_client->SendReliableMessage(message);
+      }
+    } else {
+      for (auto& connections_to_client : connections_to_clients_) {
+        if (!reliable_corrections_
+            && (*connections_to_client).PeerSupportsUnreliableParts()) {
+          (*connections_to_client).SendUnreliableMessage(message);
+        } else {
+          (*connections_to_client).SendReliableMessage(message);
+        }
       }
     }
     if (writing_replay_) {
@@ -2270,9 +2287,9 @@ void SessionStream::OnClientConnected(ConnectionToClient* c) {
       c->SendReliableMessage(out_message);
     }
 
-    // Also send a correction packet to sync up all our dynamics.
-    // (technically could do this *just* for the new client)
-    SendPhysicsCorrection(false);
+    // Also send a correction packet to sync up all our dynamics for the
+    // joining client only (so other clients aren't disturbed).
+    SendPhysicsCorrection(false, c);
   }
 }
 

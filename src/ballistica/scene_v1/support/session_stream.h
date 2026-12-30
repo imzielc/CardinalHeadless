@@ -26,7 +26,8 @@ auto IsPackableAttrCommand(uint8_t cmd) -> bool;
 // stream of messages that can be saved to file or sent over the network.
 class SessionStream : public Object, public ClientControllerInterface {
  public:
-  SessionStream(HostSession* host_session, bool save_replay);
+  SessionStream(HostSession* host_session, bool save_replay,
+                bool register_as_default_controller = true);
   ~SessionStream() override;
   void SetTime(millisecs_t t);
   void AddScene(Scene* s);
@@ -142,6 +143,8 @@ class SessionStream : public Object, public ClientControllerInterface {
                                  float b, SceneDepiction* depiction);
   void OnClientConnected(ConnectionToClient* c) override;
   void OnClientDisconnected(ConnectionToClient* c) override;
+  auto GetHostSession() -> HostSession* override { return host_session_; }
+  auto client_count() const -> size_t { return connections_to_clients_.size(); }
   auto GetOutMessage() const -> std::vector<uint8_t>;
 
   /// Declare the session's full asset-package table (index -> apverid)
@@ -190,7 +193,8 @@ class SessionStream : public Object, public ClientControllerInterface {
   std::vector<std::string> declared_packages_;
 
   void ShipSessionCommandsMessage();
-  void SendPhysicsCorrection(bool blend);
+  void SendPhysicsCorrection(bool blend,
+                             ConnectionToClient* only_client = nullptr);
   void EndCommand(bool is_time_set = false);
   void WriteString(const std::string& s);
   void WriteFloat(float val);
@@ -292,6 +296,7 @@ class SessionStream : public Object, public ClientControllerInterface {
   std::vector<ConnectionToClient*> connections_to_clients_ignored_;
   classic::ClassicAppMode* app_mode_;
   bool writing_replay_{};
+  bool registered_as_default_controller_{};
   millisecs_t last_physics_correction_time_{};
   millisecs_t last_send_time_{};
   // Ship gating (see EndCommand): the foreground scene has stepped

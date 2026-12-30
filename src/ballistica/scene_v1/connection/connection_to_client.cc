@@ -65,6 +65,20 @@ void ConnectionToClient::SetController(ClientControllerInterface* c) {
   }
 }
 
+void ConnectionToClient::DetachAllPlayers() {
+  for (auto&& i : client_input_devices_) {
+    if (!i.second) {
+      continue;
+    }
+    if (auto* cid_delegate =
+            dynamic_cast<ClientInputDeviceDelegate*>(&i.second->delegate())) {
+      if (cid_delegate->GetPlayer() != nullptr) {
+        cid_delegate->DetachFromPlayer();
+      }
+    }
+  }
+}
+
 ConnectionToClient::~ConnectionToClient() {
   // If we've got a controller, disconnect from it.
   SetController(nullptr);
@@ -907,15 +921,18 @@ void ConnectionToClient::HandleMessagePacket(
                     "msg.");
         break;
       }
-      if (auto* hs =
-              dynamic_cast<HostSession*>(appmode->GetForegroundSession())) {
+      HostSession* target_hs = controller_ ? controller_->GetHostSession() : nullptr;
+      if (!target_hs) {
+        target_hs = dynamic_cast<HostSession*>(appmode->GetForegroundSession());
+      }
+      if (target_hs) {
         if (!cid->AttachedToPlayer()) {
           // (A v1-auth join-delay lived here -- stall the player
           // request until the client's master-server info arrived; it
           // died with the protocol-40 hosting floor, since client-auth
           // is always v2 and verified *before* the connection is
           // allowed.)
-          hs->RequestPlayer(cid_d);
+          target_hs->RequestPlayer(cid_d);
         }
       } else {
         BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
@@ -955,7 +972,11 @@ auto ConnectionToClient::GetCombinedSpec() -> PlayerSpec {
   // A client with exactly one player in the game goes by that player's
   // name. (Unverified players' names already have their icons stripped;
   // see Player name handling in the lobby.)
-  if (auto* hs = dynamic_cast<HostSession*>(appmode->GetForegroundSession())) {
+  HostSession* hs = controller_ ? controller_->GetHostSession() : nullptr;
+  if (!hs) {
+    hs = dynamic_cast<HostSession*>(appmode->GetForegroundSession());
+  }
+  if (hs) {
     std::string only_name;
     int count{};
     for (auto&& p : hs->players()) {

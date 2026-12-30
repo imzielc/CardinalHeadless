@@ -17,7 +17,8 @@ namespace ballistica::scene_v1 {
 
 class HostSession : public Session {
  public:
-  explicit HostSession(PyObject* session_type_obj);
+  explicit HostSession(PyObject* session_type_obj,
+                       bool is_side_session = false);
   ~HostSession() override;
 
   // Return a borrowed python ref.

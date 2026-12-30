@@ -15,6 +15,7 @@ class ClientControllerInterface {
  public:
   virtual void OnClientConnected(ConnectionToClient* c) = 0;
   virtual void OnClientDisconnected(ConnectionToClient* c) = 0;
+  virtual auto GetHostSession() -> HostSession* { return nullptr; }
 };
 
 }  // namespace ballistica::scene_v1

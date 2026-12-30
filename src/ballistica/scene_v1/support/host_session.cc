@@ -35,8 +35,9 @@
 
 namespace ballistica::scene_v1 {
 
-HostSession::HostSession(PyObject* session_type_obj)
-    : last_kick_idle_players_decrement_time_(g_core->AppTimeMillisecs()) {
+HostSession::HostSession(PyObject* session_type_obj, bool is_side_session)
+    : Session(is_side_session),
+      last_kick_idle_players_decrement_time_(g_core->AppTimeMillisecs()) {
   assert(g_base->logic);
   assert(g_base->InLogicThread());
   assert(session_type_obj != nullptr);
@@ -77,11 +78,13 @@ HostSession::HostSession(PyObject* session_type_obj)
   bool do_replay = !is_main_menu_;
 
   // At the moment headless-server don't write replays.
-  if (g_core->HeadlessMode()) {
+  if (g_core->HeadlessMode() || is_side_session) {
     do_replay = false;
   }
 
-  output_stream_ = Object::New<SessionStream>(this, do_replay);
+  output_stream_ = Object::New<SessionStream>(this, do_replay,
+                                              /*register_as_default=*/
+                                              !is_side_session);
 
   // First thing on the stream: declare our package table so replays
   // open with it (joining clients get their own copy via
@@ -96,13 +99,17 @@ HostSession::HostSession(PyObject* session_type_obj)
     output_stream_->AddScene(scene_.get());
   }
 
-  // Start by showing the progress bar instead of hitching.
-  g_base->graphics->EnableProgressBar(true);
+  if (!is_side_session) {
+    // Start by showing the progress bar instead of hitching.
+    g_base->graphics->EnableProgressBar(true);
 
-  // Now's a good time to run garbage collection; there should be pretty much
-  // no game stuff to speak of in existence (provided the last session went
-  // down peacefully).
-  g_base->python->objs().Get(base::BasePython::ObjID::kAppGCCollectCall).Call();
+    // Now's a good time to run garbage collection; there should be pretty much
+    // no game stuff to speak of in existence (provided the last session went
+    // down peacefully).
+    g_base->python->objs()
+        .Get(base::BasePython::ObjID::kAppGCCollectCall)
+        .Call();
+  }
 
   // Instantiate our Python Session instance.
   PythonRef obj;
@@ -124,7 +131,9 @@ HostSession::HostSession(PyObject* session_type_obj)
 
   // Lastly, keep the python layer fed with our latest player count in case
   // it is updating the master-server with our current/max player counts.
-  appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+  if (!is_side_session) {
+    appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+  }
 }
 
 auto HostSession::GetHostSession() -> HostSession* { return this; }
@@ -281,13 +290,15 @@ void HostSession::RequestPlayer(SceneV1InputDeviceDelegate* device) {
   }
 
   // If he was accepted, update our game roster with the new info.
-  if (accept) {
+  if (accept && !is_side_session()) {
     appmode->UpdateGameRoster();
   }
 
   // Lastly, keep the python layer fed with our latest player count in case it
   // is updating the master-server with our current/max player counts.
-  appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+  if (!is_side_session()) {
+    appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+  }
 }
 
 void HostSession::RemovePlayer(Player* player) {
@@ -316,11 +327,14 @@ void HostSession::RemovePlayer(Player* player) {
       }
 
       // Update our game roster with the departure.
-      appmode->UpdateGameRoster();
+      if (!is_side_session()) {
+        appmode->UpdateGameRoster();
 
-      // Lastly, keep the python layer fed with our latest player count in case
-      // it is updating the master-server with our current/max player counts.
-      appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+        // Lastly, keep the python layer fed with our latest player count in
+        // case it is updating the master-server with our current/max player
+        // counts.
+        appmode->SetPublicPartyPlayerCount(static_cast<int>(players_.size()));
+      }
 
       return;
     }

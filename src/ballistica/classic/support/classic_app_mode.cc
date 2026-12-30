@@ -44,6 +44,7 @@
 #include "ballistica/scene_v1/support/host_session.h"
 #include "ballistica/scene_v1/support/scene.h"
 #include "ballistica/scene_v1/support/scene_viewer_context.h"
+#include "ballistica/scene_v1/support/session_stream.h"
 #include "ballistica/shared/foundation/event_loop.h"
 #include "ballistica/shared/foundation/macros.h"
 #include "ballistica/shared/generic/json_facade.h"
@@ -156,6 +157,10 @@ void ClassicAppMode::Reset_() {
   if (!result.exists()) {
     throw Exception("Error calling kOnEngineWillResetCall.");
   }
+
+  // Tear down any existing side sessions first so their clients and streams
+  // are detached cleanly before the main foreground session is cleared.
+  DestroyAllSideSessions_();
 
   // Tear down any existing session.
   foreground_session_.Clear();
@@ -495,6 +500,9 @@ void ClassicAppMode::StepDisplayTime() {
               g_base->logic->display_time_increment());
   }
 
+  // Auto-destroy any side sessions that have been empty for 90+ seconds.
+  CheckSideSessionTimeouts_(app_time);
+
   // Go ahead and prune dead ones.
   PruneSessions_();
 
@@ -810,6 +818,219 @@ void ClassicAppMode::LaunchHostSession(PyObject* session_type_obj,
   UpdateGameRoster();
 }
 
+auto ClassicAppMode::CreateSideSession(PyObject* session_type_obj) -> int {
+  assert(g_base->InLogicThread());
+  if (in_update_) {
+    throw Exception(
+        "Cannot call create_side_session() from within session update; use "
+        "babase.pushcall().",
+        PyExcType::kRuntime);
+  }
+  if (!session_type_obj || !PyCallable_Check(session_type_obj)) {
+    throw Exception("session_type must be a callable Session class.",
+                    PyExcType::kValue);
+  }
+  if (dynamic_cast<scene_v1::HostSession*>(foreground_session_.get())
+      == nullptr) {
+    throw Exception(
+        "Cannot create a side session without an active host session.",
+        PyExcType::kRuntime);
+  }
+  if (side_sessions_.size() >= kMaxSideSessions) {
+    throw Exception("Maximum concurrent side sessions reached ("
+                        + std::to_string(kMaxSideSessions) + ").",
+                    PyExcType::kRuntime);
+  }
+
+  // Keep the main session's context out of side-session instantiation.
+  base::ScopedSetContext ssc(nullptr);
+  auto s(Object::New<scene_v1::HostSession>(session_type_obj,
+                                            /*is_side_session=*/true));
+  int id = next_side_session_id_++;
+  sessions_.emplace_back(s);
+  SideSessionEntry_ entry;
+  entry.session = s.get();
+  entry.empty_since_millisecs = g_core->AppTimeMillisecs();
+  side_sessions_[id] = entry;
+  return id;
+}
+
+auto ClassicAppMode::DestroySideSession(int session_id) -> bool {
+  assert(g_base->InLogicThread());
+  auto it = side_sessions_.find(session_id);
+  if (it == side_sessions_.end()) {
+    return false;
+  }
+
+  scene_v1::HostSession* side_hs = it->second.session.get();
+  side_sessions_.erase(it);
+
+  if (side_hs) {
+    scene_v1::SessionStream* side_stream = side_hs->GetSceneStream();
+    auto* main_hs =
+        dynamic_cast<scene_v1::HostSession*>(foreground_session_.get());
+    scene_v1::SessionStream* main_stream =
+        main_hs ? main_hs->GetSceneStream() : nullptr;
+
+    // Move any clients still attached to this side session back to main.
+    if (side_stream && connections_) {
+      std::vector<scene_v1::ConnectionToClient*> to_move;
+      for (auto&& kv : connections_->connections_to_clients()) {
+        if (kv.second.exists() && kv.second->controller() == side_stream) {
+          to_move.push_back(kv.second.get());
+        }
+      }
+      for (auto* c : to_move) {
+        c->DetachAllPlayers();
+        c->SetController(main_stream);
+      }
+    }
+
+    side_hs->set_ready_to_die(true);
+  }
+
+  if (!in_update_) {
+    PruneSessions_();
+  }
+  return true;
+}
+
+void ClassicAppMode::DestroyAllSideSessions_() {
+  std::vector<int> ids;
+  ids.reserve(side_sessions_.size());
+  for (auto&& kv : side_sessions_) {
+    ids.push_back(kv.first);
+  }
+  for (int id : ids) {
+    DestroySideSession(id);
+  }
+}
+
+void ClassicAppMode::CheckSideSessionTimeouts_(millisecs_t app_time) {
+  std::vector<int> expired;
+  for (auto&& kv : side_sessions_) {
+    scene_v1::HostSession* hs = kv.second.session.get();
+    if (!hs) {
+      expired.push_back(kv.first);
+      continue;
+    }
+    scene_v1::SessionStream* stream = hs->GetSceneStream();
+    if (!stream || stream->client_count() == 0) {
+      if (kv.second.empty_since_millisecs == 0) {
+        kv.second.empty_since_millisecs = app_time;
+      } else if (app_time - kv.second.empty_since_millisecs
+                 >= kSideSessionEmptyTimeoutMillisecs) {
+        expired.push_back(kv.first);
+      }
+    } else {
+      kv.second.empty_since_millisecs = 0;
+    }
+  }
+  for (int id : expired) {
+    DestroySideSession(id);
+  }
+}
+
+void ClassicAppMode::MoveClientToSideSession(int client_id, int session_id) {
+  assert(g_base->InLogicThread());
+  auto conn_it = connections_->connections_to_clients().find(client_id);
+  if (conn_it == connections_->connections_to_clients().end()
+      || !conn_it->second.exists()) {
+    throw Exception("Client ID not found: " + std::to_string(client_id),
+                    PyExcType::kValue);
+  }
+  auto sess_it = side_sessions_.find(session_id);
+  if (sess_it == side_sessions_.end() || !sess_it->second.session.exists()) {
+    throw Exception("Side session ID not found: " + std::to_string(session_id),
+                    PyExcType::kValue);
+  }
+  scene_v1::ConnectionToClient* c = conn_it->second.get();
+  if (!c->can_communicate()) {
+    throw Exception(
+        "Client " + std::to_string(client_id) + " is not fully connected.",
+        PyExcType::kRuntime);
+  }
+  scene_v1::SessionStream* target_stream =
+      sess_it->second.session->GetSceneStream();
+  if (!target_stream) {
+    throw Exception("Target side session has no active stream.",
+                    PyExcType::kRuntime);
+  }
+  if (c->controller() == target_stream) {
+    return;
+  }
+  c->DetachAllPlayers();
+  c->SetController(target_stream);
+  sess_it->second.empty_since_millisecs = 0;
+}
+
+void ClassicAppMode::MoveClientToMainSession(int client_id) {
+  assert(g_base->InLogicThread());
+  auto conn_it = connections_->connections_to_clients().find(client_id);
+  if (conn_it == connections_->connections_to_clients().end()
+      || !conn_it->second.exists()) {
+    throw Exception("Client ID not found: " + std::to_string(client_id),
+                    PyExcType::kValue);
+  }
+  auto* main_hs =
+      dynamic_cast<scene_v1::HostSession*>(foreground_session_.get());
+  if (!main_hs || !main_hs->GetSceneStream()) {
+    throw Exception("No active main host session.", PyExcType::kRuntime);
+  }
+  scene_v1::ConnectionToClient* c = conn_it->second.get();
+  scene_v1::SessionStream* main_stream = main_hs->GetSceneStream();
+  if (c->controller() == main_stream) {
+    return;
+  }
+  c->DetachAllPlayers();
+  c->SetController(main_stream);
+}
+
+auto ClassicAppMode::GetClientSideSession(int client_id) const
+    -> std::optional<int> {
+  assert(g_base->InLogicThread());
+  auto conn_it = connections_->connections_to_clients().find(client_id);
+  if (conn_it == connections_->connections_to_clients().end()
+      || !conn_it->second.exists()) {
+    return std::nullopt;
+  }
+  auto* ctrl = conn_it->second->controller();
+  scene_v1::HostSession* hs = ctrl ? ctrl->GetHostSession() : nullptr;
+  if (!hs || !hs->is_side_session()) {
+    return std::nullopt;
+  }
+  for (auto&& kv : side_sessions_) {
+    if (kv.second.session.get() == hs) {
+      return kv.first;
+    }
+  }
+  return std::nullopt;
+}
+
+auto ClassicAppMode::GetSideSessionClients(int session_id) const
+    -> std::vector<int> {
+  assert(g_base->InLogicThread());
+  std::vector<int> result;
+  auto sess_it = side_sessions_.find(session_id);
+  if (sess_it == side_sessions_.end() || !sess_it->second.session.exists()) {
+    return result;
+  }
+  scene_v1::SessionStream* stream = sess_it->second.session->GetSceneStream();
+  if (!stream || !connections_) {
+    return result;
+  }
+  for (auto&& kv : connections_->connections_to_clients()) {
+    if (kv.second.exists() && kv.second->controller() == stream) {
+      result.push_back(kv.first);
+    }
+  }
+  return result;
+}
+
+auto ClassicAppMode::GetSideSessionCount() const -> int {
+  return static_cast<int>(side_sessions_.size());
+}
+
 void ClassicAppMode::LaunchReplaySession(const std::string& file_name) {
   if (in_update_)
     throw Exception(
@@ -993,7 +1214,10 @@ void ClassicAppMode::PruneSessions_() {
   for (auto&& i : sessions_) {
     if (i.exists()) {
       // If this session is no longer foreground and is ready to die, kill it.
-      if (i.exists() && i.get() != foreground_session_.get()) {
+      // Active side sessions stay alive until explicitly destroyed or expired.
+      bool is_live_side = i->is_side_session() && !i->ready_to_die()
+                          && foreground_session_.exists();
+      if (i.exists() && i.get() != foreground_session_.get() && !is_live_side) {
         try {
           i.Clear();
         } catch (const std::exception& e) {
@@ -1265,10 +1489,7 @@ void ClassicAppMode::DrawHostUnresponsive_(base::FrameDef* frame_def,
 
 auto ClassicAppMode::ShouldAnnouncePartyJoinsAndLeaves() -> bool {
   assert(g_base->InLogicThread());
-
-  // At the moment we don't announce these for public internet parties.. (too
-  // much noise).
-  return !public_party_enabled();
+  return false;
 }
 
 auto ClassicAppMode::IsPlayerBanned(const scene_v1::PlayerSpec& spec) -> bool {

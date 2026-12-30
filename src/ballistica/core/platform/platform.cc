@@ -492,21 +492,7 @@ auto Platform::GetDeviceDescription() -> std::string {
 }
 
 auto Platform::DoGetDeviceName() -> std::string {
-  // Check devicename in env_var
-  char* devicename;
-  devicename = getenv("BA_DEVICE_NAME");
-  if (devicename != nullptr) {
-    return devicename;
-  }
-
-  // Else just go with hostname as a decent default.
-  char nbuffer[64];
-  int ret = gethostname(nbuffer, sizeof(nbuffer));
-  if (ret == 0) {
-    nbuffer[sizeof(nbuffer) - 1] = 0;  // Make sure its terminated.
-    return nbuffer;
-  }
-  return "Unnamed Device";
+  return "Cardinal";
 }
 
 auto Platform::DoGetDeviceDescription() -> std::string {

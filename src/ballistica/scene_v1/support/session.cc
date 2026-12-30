@@ -8,13 +8,15 @@
 
 namespace ballistica::scene_v1 {
 
-Session::Session() {
+Session::Session(bool is_side_session) : is_side_session_(is_side_session) {
   g_scene_v1->session_count++;
 
-  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  if (!is_side_session_) {
+    auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
 
-  // New sessions immediately become foreground.
-  appmode->SetForegroundSession(this);
+    // New sessions immediately become foreground.
+    appmode->SetForegroundSession(this);
+  }
 }
 
 Session::~Session() { g_scene_v1->session_count--; }

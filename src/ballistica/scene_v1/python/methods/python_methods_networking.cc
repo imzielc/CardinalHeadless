@@ -16,6 +16,7 @@
 #include "ballistica/core/python/core_python.h"
 #include "ballistica/scene_v1/connection/connection_set.h"
 #include "ballistica/scene_v1/connection/connection_to_client.h"
+#include "ballistica/scene_v1/connection/connection_to_client_udp.h"
 #include "ballistica/scene_v1/connection/connection_to_host_udp.h"
 #include "ballistica/scene_v1/python/scene_v1_python.h"
 #include "ballistica/scene_v1/support/huffman.h"
@@ -794,6 +795,313 @@ static PyMethodDef PyGetClientPingDef = {
     "Return the current ping (RTT in ms) for a connected client.\n"
     "Returns -1.0 if client_id is invalid.\n"};
 
+// --------------------------- get_client_ip -----------------------------------
+
+static auto PyGetClientIP(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  static const char* kwlist[] = {"client_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char**>(kwlist), &client_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  auto&& connection{
+      appmode->connections()->connections_to_clients().find(client_id)};
+  if (connection == appmode->connections()->connections_to_clients().end()) {
+    Py_RETURN_NONE;
+  }
+  assert(connection->second.exists());
+  auto* udp = connection->second->GetAsUDP();
+  if (!udp) {
+    Py_RETURN_NONE;
+  }
+  SockAddr addr = udp->addr();
+  if (!addr.IsV6()) {
+    return PyUnicode_FromString(addr.AddressString().c_str());
+  }
+  const auto& sin6 = addr.AsSockAddrIn6()->sin6_addr;
+  if (IN6_IS_ADDR_V4MAPPED(&sin6)) {
+    char ip_str[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, sin6.s6_addr + 12, ip_str, INET_ADDRSTRLEN)
+        != nullptr) {
+      return PyUnicode_FromString(ip_str);
+    }
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetClientIPDef = {
+    "get_client_ip",             // name
+    (PyCFunction)PyGetClientIP,  // method
+    METH_VARARGS | METH_KEYWORDS,  // flags
+
+    "get_client_ip(client_id: int) -> str | None\n"
+    "\n"
+    "Return the IPv4 address string (x.x.x.x) for a connected client.\n"
+    "Returns None if client_id is invalid, not a UDP connection, or has no\n"
+    "IPv4 address (including IPv4-mapped IPv6 addresses, which are unwrapped).",
+};
+
+// ------------------------- create_side_session -------------------------------
+
+static auto PyCreateSideSession(PyObject* self, PyObject* args,
+                                PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  PyObject* session_type_obj;
+  static const char* kwlist[] = {"session_type", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "O",
+                                   const_cast<char**>(kwlist),
+                                   &session_type_obj)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  int session_id = appmode->CreateSideSession(session_type_obj);
+  return PyLong_FromLong(session_id);
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyCreateSideSessionDef = {
+    "create_side_session",            // name
+    (PyCFunction)PyCreateSideSession,  // method
+    METH_VARARGS | METH_KEYWORDS,     // flags
+
+    "create_side_session(session_type: type) -> int\n"
+    "\n"
+    "Create an isolated on-demand side HostSession (max 3 concurrent) and\n"
+    "return its integer session_id. Raises ValueError or RuntimeError on\n"
+    "invalid arguments, missing main host session, or when at capacity.",
+};
+
+// ------------------------- destroy_side_session ------------------------------
+
+static auto PyDestroySideSession(PyObject* self, PyObject* args,
+                                 PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int session_id;
+  static const char* kwlist[] = {"session_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char**>(kwlist), &session_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  if (appmode->DestroySideSession(session_id)) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyDestroySideSessionDef = {
+    "destroy_side_session",             // name
+    (PyCFunction)PyDestroySideSession,  // method
+    METH_VARARGS | METH_KEYWORDS,       // flags
+
+    "destroy_side_session(session_id: int) -> bool\n"
+    "\n"
+    "Immediately destroy a side session, moving any remaining clients back\n"
+    "to the main session. Returns True if found and destroyed, False else.",
+};
+
+// ---------------------- move_client_to_side_session --------------------------
+
+static auto PyMoveClientToSideSession(PyObject* self, PyObject* args,
+                                      PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  int session_id;
+  static const char* kwlist[] = {"client_id", "session_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "ii",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &session_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  appmode->MoveClientToSideSession(client_id, session_id);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyMoveClientToSideSessionDef = {
+    "move_client_to_side_session",            // name
+    (PyCFunction)PyMoveClientToSideSession,   // method
+    METH_VARARGS | METH_KEYWORDS,             // flags
+
+    "move_client_to_side_session(client_id: int, session_id: int) -> None\n"
+    "\n"
+    "Detach a client's players from their current session and move the\n"
+    "client into the given side session. Raises ValueError or RuntimeError\n"
+    "if the client or side session does not exist or is not ready.",
+};
+
+// ---------------------- move_client_to_main_session --------------------------
+
+static auto PyMoveClientToMainSession(PyObject* self, PyObject* args,
+                                      PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  static const char* kwlist[] = {"client_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char**>(kwlist), &client_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  appmode->MoveClientToMainSession(client_id);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyMoveClientToMainSessionDef = {
+    "move_client_to_main_session",            // name
+    (PyCFunction)PyMoveClientToMainSession,   // method
+    METH_VARARGS | METH_KEYWORDS,             // flags
+
+    "move_client_to_main_session(client_id: int) -> None\n"
+    "\n"
+    "Detach a client's players from their current session and move the\n"
+    "client back to the main foreground host session. Raises ValueError or\n"
+    "RuntimeError if the client or main session is unavailable.",
+};
+
+// ----------------------- get_client_side_session -----------------------------
+
+static auto PyGetClientSideSession(PyObject* self, PyObject* args,
+                                   PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  static const char* kwlist[] = {"client_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char**>(kwlist), &client_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  auto sid = appmode->GetClientSideSession(client_id);
+  if (sid.has_value()) {
+    return PyLong_FromLong(*sid);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetClientSideSessionDef = {
+    "get_client_side_session",             // name
+    (PyCFunction)PyGetClientSideSession,   // method
+    METH_VARARGS | METH_KEYWORDS,          // flags
+
+    "get_client_side_session(client_id: int) -> int | None\n"
+    "\n"
+    "Return the side session_id a client is currently in, or None if they\n"
+    "are in the main session or not connected.",
+};
+
+// ------------------------ get_side_session_count -----------------------------
+
+static auto PyGetSideSessionCount(PyObject* self, PyObject* args,
+                                  PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  static const char* kwlist[] = {nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "",
+                                   const_cast<char**>(kwlist))) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  return PyLong_FromLong(appmode->GetSideSessionCount());
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetSideSessionCountDef = {
+    "get_side_session_count",             // name
+    (PyCFunction)PyGetSideSessionCount,   // method
+    METH_VARARGS | METH_KEYWORDS,         // flags
+
+    "get_side_session_count() -> int\n"
+    "\n"
+    "Return the number of currently active side sessions.",
+};
+
+// ----------------------- get_side_session_clients ----------------------------
+
+static auto PyGetSideSessionClients(PyObject* self, PyObject* args,
+                                    PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int session_id;
+  static const char* kwlist[] = {"session_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
+                                   const_cast<char**>(kwlist), &session_id)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  auto clients = appmode->GetSideSessionClients(session_id);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(clients.size()));
+  for (size_t i = 0; i < clients.size(); ++i) {
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i),
+                    PyLong_FromLong(clients[i]));
+  }
+  return list;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetSideSessionClientsDef = {
+    "get_side_session_clients",             // name
+    (PyCFunction)PyGetSideSessionClients,   // method
+    METH_VARARGS | METH_KEYWORDS,           // flags
+
+    "get_side_session_clients(session_id: int) -> list[int]\n"
+    "\n"
+    "Return the list of client_ids currently attached to the given side\n"
+    "session. Returns an empty list if session_id is invalid or empty.",
+};
+
+// ---------------------- send_client_screen_message ---------------------------
+
+static auto PySendClientScreenMessage(PyObject* self, PyObject* args,
+                                      PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  PyObject* msg_obj;
+  PyObject* color_obj = Py_None;
+  static const char* kwlist[] = {"client_id", "message", "color", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "iO|O",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &msg_obj, &color_obj)) {
+    return nullptr;
+  }
+  std::string message = g_base->python->GetPyLString(msg_obj);
+  float r = 1.0f;
+  float g = 1.0f;
+  float b = 1.0f;
+  if (color_obj != Py_None) {
+    Vector3f c = Python::GetVector3f(color_obj);
+    r = c.x;
+    g = c.y;
+    b = c.z;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  auto it = appmode->connections()->connections_to_clients().find(client_id);
+  if (it == appmode->connections()->connections_to_clients().end()
+      || !it->second.exists() || !it->second->can_communicate()) {
+    Py_RETURN_FALSE;
+  }
+  it->second->SendScreenMessage(message, r, g, b);
+  Py_RETURN_TRUE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySendClientScreenMessageDef = {
+    "send_client_screen_message",             // name
+    (PyCFunction)PySendClientScreenMessage,   // method
+    METH_VARARGS | METH_KEYWORDS,             // flags
+
+    "send_client_screen_message(client_id: int, message: str,\n"
+    "                           color: tuple[float, float, float] = (1, 1, 1))\n"
+    "    -> bool\n"
+    "\n"
+    "Send a private HUD screen message to a single client only.\n"
+    "Returns True if sent, False if client_id is missing or not connected.",
+};
+
 // Wrap a serialized bacommon.hostui.Message as a host-ui jmessage.
 static auto HostUIJMessage_(const std::string& message) -> std::string {
   return "{\"t\":" + std::to_string(BA_JMESSAGE_HOST_UI) + ",\"d\":" + message
@@ -1210,6 +1518,15 @@ auto PythonMethodsNetworking::GetMethods() -> std::vector<PyMethodDef> {
       PyDisconnectClientDef,
       PyGetClientPublicDeviceUUIDDef,
       PyGetClientPingDef,
+      PyGetClientIPDef,
+      PyCreateSideSessionDef,
+      PyDestroySideSessionDef,
+      PyMoveClientToSideSessionDef,
+      PyMoveClientToMainSessionDef,
+      PyGetClientSideSessionDef,
+      PyGetSideSessionCountDef,
+      PyGetSideSessionClientsDef,
+      PySendClientScreenMessageDef,
       PyHostUISendToClientDef,
       PyHostUISendToHostDef,
       PyGetConnectionToHostInfoDef,

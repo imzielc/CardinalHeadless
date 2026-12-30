@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ballistica/base/app_mode/app_mode.h"
@@ -123,6 +124,17 @@ class ClassicAppMode : public base::AppMode {
       base::BenchmarkType benchmark_type = base::BenchmarkType::kNone);
   void LaunchReplaySession(const std::string& file_name);
   void LaunchClientSession();
+
+  static constexpr size_t kMaxSideSessions = 3;
+  static constexpr millisecs_t kSideSessionEmptyTimeoutMillisecs = 90 * 1000;
+
+  auto CreateSideSession(PyObject* session_type_obj) -> int;
+  auto DestroySideSession(int session_id) -> bool;
+  void MoveClientToSideSession(int client_id, int session_id);
+  void MoveClientToMainSession(int client_id);
+  auto GetClientSideSession(int client_id) const -> std::optional<int>;
+  auto GetSideSessionClients(int session_id) const -> std::vector<int>;
+  auto GetSideSessionCount() const -> int;
 
   auto GetNetworkDebugString() -> std::string override;
   auto GetDisplayPing() -> std::optional<float> override;
@@ -417,6 +429,14 @@ class ClassicAppMode : public base::AppMode {
   std::list<std::string> chat_message_senders_;
   // *All* existing sessions (including old ones waiting to shut down).
   std::vector<Object::Ref<scene_v1::Session> > sessions_;
+  struct SideSessionEntry_ {
+    Object::WeakRef<scene_v1::HostSession> session;
+    millisecs_t empty_since_millisecs{};
+  };
+  int next_side_session_id_{1};
+  std::unordered_map<int, SideSessionEntry_> side_sessions_;
+  void CheckSideSessionTimeouts_(millisecs_t app_time);
+  void DestroyAllSideSessions_();
   Object::WeakRef<scene_v1::Scene> foreground_scene_;
   Object::WeakRef<scene_v1::Session> foreground_session_;
 

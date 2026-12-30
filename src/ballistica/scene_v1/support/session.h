@@ -12,7 +12,7 @@ namespace ballistica::scene_v1 {
 
 class Session : public SceneV1Context {
  public:
-  Session();
+  explicit Session(bool is_side_session = false);
   ~Session() override;
 
   /// Update the session. Passed a legacy millisecs advance and
@@ -38,10 +38,15 @@ class Session : public SceneV1Context {
   virtual void DebugSpeedMultChanged();
   auto benchmark_type() const -> base::BenchmarkType { return benchmark_type_; }
   void set_benchmark_type(base::BenchmarkType val) { benchmark_type_ = val; }
+  auto is_side_session() const -> bool { return is_side_session_; }
+  auto ready_to_die() const -> bool { return ready_to_die_; }
+  void set_ready_to_die(bool val) { ready_to_die_ = val; }
   virtual void DumpFullState(SessionStream* s);
 
  private:
   base::BenchmarkType benchmark_type_ = base::BenchmarkType::kNone;
+  bool is_side_session_{};
+  bool ready_to_die_{};
 };
 
 }  // namespace ballistica::scene_v1

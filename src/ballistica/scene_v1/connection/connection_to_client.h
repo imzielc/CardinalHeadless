@@ -26,6 +26,8 @@ class ConnectionToClient : public Connection {
   // More efficient than dynamic_cast (hmm do we still want this?).
   virtual auto GetAsUDP() -> ConnectionToClientUDP*;
   void SetController(ClientControllerInterface* c);
+  auto controller() const -> ClientControllerInterface* { return controller_; }
+  void DetachAllPlayers();
   auto GetPlayerProfiles() const -> PyObject* { return player_profiles_.get(); }
   /// The classic-inventory purchase legacy-ids owned by this client's
   /// account as provided by the master server, or ``Py_None`` /
