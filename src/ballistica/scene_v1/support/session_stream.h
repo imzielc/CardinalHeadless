@@ -147,6 +147,22 @@ class SessionStream : public Object, public ClientControllerInterface {
   auto client_count() const -> size_t { return connections_to_clients_.size(); }
   auto GetOutMessage() const -> std::vector<uint8_t>;
 
+  // Raw command helpers for standalone per-client streams (no host_session_).
+  void WriteRawAddNode(int64_t scene_id, int64_t node_type_id, int64_t node_id);
+  void WriteRawNodeOnCreate(int64_t node_id);
+  void WriteRawRemoveNode(int64_t node_id);
+  void WriteRawSetNodeAttrFloat(int64_t node_id, int64_t attr_index, float val);
+  void WriteRawSetNodeAttrInt(int64_t node_id, int64_t attr_index, int64_t val);
+  void WriteRawSetNodeAttrBool(int64_t node_id, int64_t attr_index, bool val);
+  void WriteRawSetNodeAttrString(int64_t node_id, int64_t attr_index,
+                                 const std::string& val);
+  void WriteRawSetNodeAttrFloats(int64_t node_id, int64_t attr_index,
+                                 const std::vector<float>& vals);
+  void WriteRawSetNodeAttrInts(int64_t node_id, int64_t attr_index,
+                               const std::vector<int64_t>& vals);
+  void WriteRawSetNodeAttrTexture(int64_t node_id, int64_t attr_index,
+                                  int64_t texture_stream_id);
+
   /// Declare the session's full asset-package table (index -> apverid)
   /// up front. Emitted at the start of the live stream (so replays open
   /// with it) and at the top of baseline dumps (so every joining client

@@ -1353,6 +1353,98 @@ void SessionStream::AddNode(Node* n) {
   EndCommand();
 }
 
+void SessionStream::WriteRawAddNode(int64_t scene_id, int64_t node_type_id,
+                                    int64_t node_id) {
+  assert(!host_session_);
+  WriteCommandInt64_3(SessionCommand::kAddNode, scene_id, node_type_id,
+                      node_id);
+  EndCommand();
+}
+
+void SessionStream::WriteRawNodeOnCreate(int64_t node_id) {
+  assert(!host_session_);
+  WriteCommandInt64(SessionCommand::kNodeOnCreate, node_id);
+  EndCommand();
+}
+
+void SessionStream::WriteRawRemoveNode(int64_t node_id) {
+  assert(!host_session_);
+  WriteCommandInt64(SessionCommand::kRemoveNode, node_id);
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrFloat(int64_t node_id,
+                                             int64_t attr_index, float val) {
+  assert(!host_session_);
+  WriteCommandInt64_2(SessionCommand::kSetNodeAttrFloat, node_id, attr_index);
+  WriteFloat(val);
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrInt(int64_t node_id, int64_t attr_index,
+                                           int64_t val) {
+  assert(!host_session_);
+  WriteCommandInt64_3(SessionCommand::kSetNodeAttrInt32, node_id, attr_index,
+                      val);
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrBool(int64_t node_id, int64_t attr_index,
+                                            bool val) {
+  assert(!host_session_);
+  WriteCommandInt64_3(SessionCommand::kSetNodeAttrBool, node_id, attr_index,
+                      val);
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrString(int64_t node_id,
+                                              int64_t attr_index,
+                                              const std::string& val) {
+  assert(!host_session_);
+  WriteCommandInt64_2(SessionCommand::kSetNodeAttrString, node_id, attr_index);
+  WriteString(val);
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrFloats(int64_t node_id,
+                                              int64_t attr_index,
+                                              const std::vector<float>& vals) {
+  assert(!host_session_);
+  size_t count{vals.size()};
+  WriteCommandInt64_3(SessionCommand::kSetNodeAttrFloats, node_id, attr_index,
+                      static_cast_check_fit<int64_t>(count));
+  if (count > 0) {
+    WriteFloats(count, vals.data());
+  }
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrInts(int64_t node_id, int64_t attr_index,
+                                            const std::vector<int64_t>& vals) {
+  assert(!host_session_);
+  size_t count{vals.size()};
+  WriteCommandInt64_3(SessionCommand::kSetNodeAttrInt32s, node_id, attr_index,
+                      static_cast_check_fit<int64_t>(count));
+  if (count > 0) {
+    WriteInts64(count, vals.data());
+  }
+  EndCommand();
+}
+
+void SessionStream::WriteRawSetNodeAttrTexture(int64_t node_id,
+                                               int64_t attr_index,
+                                               int64_t texture_stream_id) {
+  assert(!host_session_);
+  if (texture_stream_id >= 0) {
+    WriteCommandInt64_3(SessionCommand::kSetNodeAttrTexture, node_id,
+                        attr_index, texture_stream_id);
+  } else {
+    WriteCommandInt64_2(SessionCommand::kSetNodeAttrTextureNull, node_id,
+                        attr_index);
+  }
+  EndCommand();
+}
+
 void SessionStream::NodeOnCreate(Node* n) {
   assert(IsValidNode(n));
   WriteCommandInt64(SessionCommand::kNodeOnCreate, n->stream_id());

@@ -826,7 +826,7 @@ auto ClassicAppMode::CreateSideSession(PyObject* session_type_obj) -> int {
         "babase.pushcall().",
         PyExcType::kRuntime);
   }
-  if (!session_type_obj || !PyCallable_Check(session_type_obj)) {
+  if (!session_type_obj) {
     throw Exception("session_type must be a callable Session class.",
                     PyExcType::kValue);
   }

@@ -2,11 +2,13 @@
 
 #include "ballistica/scene_v1/python/methods/python_methods_networking.h"
 
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "ballistica/base/assets/builtin_strings.h"
+#include "ballistica/base/dynamics/bg/bg_dynamics_world.h"
 #include "ballistica/base/networking/network_reader.h"
 #include "ballistica/base/networking/networking.h"
 #include "ballistica/base/python/base_python.h"
@@ -14,13 +16,20 @@
 #include "ballistica/core/logging/logging.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/core/python/core_python.h"
+#include "ballistica/scene_v1/assets/scene_texture.h"
 #include "ballistica/scene_v1/connection/connection_set.h"
 #include "ballistica/scene_v1/connection/connection_to_client.h"
 #include "ballistica/scene_v1/connection/connection_to_client_udp.h"
 #include "ballistica/scene_v1/connection/connection_to_host_udp.h"
+#include "ballistica/scene_v1/node/node_attribute.h"
+#include "ballistica/scene_v1/node/node_type.h"
 #include "ballistica/scene_v1/python/scene_v1_python.h"
+#include "ballistica/scene_v1/support/host_session.h"
 #include "ballistica/scene_v1/support/huffman.h"
 #include "ballistica/scene_v1/support/player_spec.h"
+#include "ballistica/scene_v1/support/scene.h"
+#include "ballistica/scene_v1/support/scene_v1_context.h"
+#include "ballistica/scene_v1/support/session_stream.h"
 #include "ballistica/scene_v1/support/zstd_packet_codec.h"
 #include "ballistica/shared/foundation/macros.h"
 #include "ballistica/shared/math/vector3f.h"
@@ -857,6 +866,10 @@ static auto PyCreateSideSession(PyObject* self, PyObject* args,
                                    &session_type_obj)) {
     return nullptr;
   }
+  if (!PyCallable_Check(session_type_obj)) {
+    throw Exception("session_type must be a callable Session class.",
+                    PyExcType::kValue);
+  }
   auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
   int session_id = appmode->CreateSideSession(session_type_obj);
   return PyLong_FromLong(session_id);
@@ -1054,52 +1067,407 @@ static PyMethodDef PyGetSideSessionClientsDef = {
     "session. Returns an empty list if session_id is invalid or empty.",
 };
 
-// ---------------------- send_client_screen_message ---------------------------
+// --------------------- private client HUD & VFX helpers ----------------------
 
-static auto PySendClientScreenMessage(PyObject* self, PyObject* args,
-                                      PyObject* keywds) -> PyObject* {
-  BA_PYTHON_TRY;
-  int client_id;
-  PyObject* msg_obj;
-  PyObject* color_obj = Py_None;
-  static const char* kwlist[] = {"client_id", "message", "color", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "iO|O",
-                                   const_cast<char**>(kwlist), &client_id,
-                                   &msg_obj, &color_obj)) {
-    return nullptr;
-  }
-  std::string message = g_base->python->GetPyLString(msg_obj);
-  float r = 1.0f;
-  float g = 1.0f;
-  float b = 1.0f;
-  if (color_obj != Py_None) {
-    Vector3f c = Python::GetVector3f(color_obj);
-    r = c.x;
-    g = c.y;
-    b = c.z;
-  }
+namespace {
+
+constexpr int64_t kPrivateClientNodeIdBase = 1000000;
+int64_t g_next_private_client_node_id = kPrivateClientNodeIdBase;
+
+auto GetConnectedClientOrThrow_(int client_id) -> ConnectionToClient* {
   auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
   auto it = appmode->connections()->connections_to_clients().find(client_id);
   if (it == appmode->connections()->connections_to_clients().end()
-      || !it->second.exists() || !it->second->can_communicate()) {
-    Py_RETURN_FALSE;
+      || !it->second.exists()) {
+    throw Exception("Client ID not found: " + std::to_string(client_id),
+                    PyExcType::kValue);
   }
-  it->second->SendScreenMessage(message, r, g, b);
-  Py_RETURN_TRUE;
+  if (!it->second->can_communicate()) {
+    throw Exception(
+        "Client " + std::to_string(client_id) + " is not fully connected.",
+        PyExcType::kRuntime);
+  }
+  return it->second.get();
+}
+
+auto GetPrivateHUDNodeTypeOrThrow_(const std::string& type_name) -> NodeType* {
+  if (type_name != "text" && type_name != "image") {
+    throw Exception(
+        "Unsupported private client node type '" + type_name
+            + "'; expected 'text' or 'image'.",
+        PyExcType::kValue);
+  }
+  auto it = g_scene_v1->node_types().find(type_name);
+  if (it == g_scene_v1->node_types().end() || !it->second) {
+    throw Exception("Node type not registered: " + type_name,
+                    PyExcType::kRuntime);
+  }
+  return it->second;
+}
+
+void ApplyPrivateNodeAttrs_(SessionStream* out, NodeType* node_type,
+                            int64_t node_id, PyObject* attrs_obj) {
+  if (!attrs_obj || attrs_obj == Py_None) {
+    return;
+  }
+  if (!PyDict_Check(attrs_obj)) {
+    throw Exception("attrs must be a dict.", PyExcType::kValue);
+  }
+  PyObject* key = nullptr;
+  PyObject* val = nullptr;
+  Py_ssize_t pos = 0;
+  while (PyDict_Next(attrs_obj, &pos, &key, &val)) {
+    std::string attr_name = Python::GetString(key);
+    NodeAttributeUnbound* attr = node_type->GetAttribute(attr_name, true);
+    int64_t idx = attr->index();
+    switch (attr->type()) {
+      case NodeAttributeType::kFloat: {
+        out->WriteRawSetNodeAttrFloat(node_id, idx, Python::GetFloat(val));
+        break;
+      }
+      case NodeAttributeType::kInt: {
+        out->WriteRawSetNodeAttrInt(node_id, idx, Python::GetInt64(val));
+        break;
+      }
+      case NodeAttributeType::kBool: {
+        out->WriteRawSetNodeAttrBool(node_id, idx, Python::GetBool(val));
+        break;
+      }
+      case NodeAttributeType::kString: {
+        out->WriteRawSetNodeAttrString(node_id, idx,
+                                       g_base->python->GetPyLString(val));
+        break;
+      }
+      case NodeAttributeType::kFloatArray: {
+        out->WriteRawSetNodeAttrFloats(node_id, idx, Python::GetFloats(val));
+        break;
+      }
+      case NodeAttributeType::kIntArray: {
+        out->WriteRawSetNodeAttrInts(node_id, idx, Python::GetInts64(val));
+        break;
+      }
+      case NodeAttributeType::kTexture: {
+        SceneTexture* tex = SceneV1Python::GetPySceneTexture(val, false, true);
+        int64_t tex_id = tex ? tex->stream_id() : -1;
+        out->WriteRawSetNodeAttrTexture(node_id, idx, tex_id);
+        break;
+      }
+      default:
+        throw Exception("Attribute '" + attr_name + "' (type "
+                            + attr->GetTypeName()
+                            + ") is not supported on private client nodes.",
+                        PyExcType::kValue);
+    }
+  }
+}
+
+}  // namespace
+
+// ---------------------------- new_client_node --------------------------------
+
+static auto PyNewClientNode(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  const char* type_name;
+  PyObject* attrs_obj = Py_None;
+  static const char* kwlist[] = {"client_id", "node_type", "attrs", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "is|O",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &type_name, &attrs_obj)) {
+    return nullptr;
+  }
+  ConnectionToClient* conn = GetConnectedClientOrThrow_(client_id);
+  NodeType* node_type = GetPrivateHUDNodeTypeOrThrow_(type_name);
+
+  Scene* scene = ContextRefSceneV1::FromCurrent().GetMutableScene();
+  if (!scene || scene->stream_id() == -1) {
+    if (auto* ctrl = conn->controller()) {
+      if (HostSession* hs = ctrl->GetHostSession()) {
+        scene = hs->scene();
+      }
+    }
+  }
+  if (!scene || scene->stream_id() == -1) {
+    throw Exception("No active scene available for private client node.",
+                    PyExcType::kRuntime);
+  }
+
+  int64_t node_id = g_next_private_client_node_id++;
+  SessionStream out(nullptr, false);
+  out.WriteRawAddNode(scene->stream_id(), node_type->id(), node_id);
+  ApplyPrivateNodeAttrs_(&out, node_type, node_id, attrs_obj);
+  out.WriteRawNodeOnCreate(node_id);
+
+  std::vector<uint8_t> msg = out.GetOutMessage();
+  if (!msg.empty()) {
+    conn->SendReliableMessage(msg);
+  }
+  return PyLong_FromLongLong(node_id);
   BA_PYTHON_CATCH;
 }
 
-static PyMethodDef PySendClientScreenMessageDef = {
-    "send_client_screen_message",             // name
-    (PyCFunction)PySendClientScreenMessage,   // method
-    METH_VARARGS | METH_KEYWORDS,             // flags
+static PyMethodDef PyNewClientNodeDef = {
+    "new_client_node",             // name
+    (PyCFunction)PyNewClientNode,  // method
+    METH_VARARGS | METH_KEYWORDS,  // flags
 
-    "send_client_screen_message(client_id: int, message: str,\n"
-    "                           color: tuple[float, float, float] = (1, 1, 1))\n"
-    "    -> bool\n"
+    "new_client_node(client_id: int, node_type: str,\n"
+    "                attrs: dict | None = None) -> int\n"
     "\n"
-    "Send a private HUD screen message to a single client only.\n"
-    "Returns True if sent, False if client_id is missing or not connected.",
+    "Create a private screen-space HUD node ('text' or 'image') visible only\n"
+    "to the specified client. Returns the reserved private node_id.",
+};
+
+// ------------------------- set_client_node_attrs -----------------------------
+
+static auto PySetClientNodeAttrs(PyObject* self, PyObject* args,
+                                 PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  long long node_id;  // NOLINT(runtime/int)
+  const char* type_name;
+  PyObject* attrs_obj;
+  static const char* kwlist[] = {"client_id", "node_id", "node_type", "attrs",
+                                 nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "iLsO",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &node_id, &type_name, &attrs_obj)) {
+    return nullptr;
+  }
+  if (node_id < kPrivateClientNodeIdBase) {
+    throw Exception("Invalid private client node_id: "
+                        + std::to_string(node_id),
+                    PyExcType::kValue);
+  }
+  ConnectionToClient* conn = GetConnectedClientOrThrow_(client_id);
+  NodeType* node_type = GetPrivateHUDNodeTypeOrThrow_(type_name);
+
+  SessionStream out(nullptr, false);
+  ApplyPrivateNodeAttrs_(&out, node_type, static_cast<int64_t>(node_id),
+                         attrs_obj);
+
+  std::vector<uint8_t> msg = out.GetOutMessage();
+  if (!msg.empty()) {
+    conn->SendReliableMessage(msg);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetClientNodeAttrsDef = {
+    "set_client_node_attrs",             // name
+    (PyCFunction)PySetClientNodeAttrs,   // method
+    METH_VARARGS | METH_KEYWORDS,        // flags
+
+    "set_client_node_attrs(client_id: int, node_id: int, node_type: str,\n"
+    "                      attrs: dict) -> None\n"
+    "\n"
+    "Update attributes on a private client HUD node created by\n"
+    "new_client_node(). Only affects the specified client.",
+};
+
+// -------------------------- delete_client_node -------------------------------
+
+static auto PyDeleteClientNode(PyObject* self, PyObject* args,
+                               PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  long long node_id;  // NOLINT(runtime/int)
+  static const char* kwlist[] = {"client_id", "node_id", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "iL",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &node_id)) {
+    return nullptr;
+  }
+  if (node_id < kPrivateClientNodeIdBase) {
+    throw Exception("Invalid private client node_id: "
+                        + std::to_string(node_id),
+                    PyExcType::kValue);
+  }
+  ConnectionToClient* conn = GetConnectedClientOrThrow_(client_id);
+  SessionStream out(nullptr, false);
+  out.WriteRawRemoveNode(static_cast<int64_t>(node_id));
+
+  std::vector<uint8_t> msg = out.GetOutMessage();
+  if (!msg.empty()) {
+    conn->SendReliableMessage(msg);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyDeleteClientNodeDef = {
+    "delete_client_node",             // name
+    (PyCFunction)PyDeleteClientNode,  // method
+    METH_VARARGS | METH_KEYWORDS,     // flags
+
+    "delete_client_node(client_id: int, node_id: int) -> None\n"
+    "\n"
+    "Delete a private client HUD node created by new_client_node().",
+};
+
+// ----------------------------- emit_client_fx --------------------------------
+
+static auto PyEmitClientFx(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  static const char* kwlist[] = {"client_id",    "position",   "velocity",
+                                 "count",        "scale",      "spread",
+                                 "chunk_type",   "emit_type",  "tendril_type",
+                                 nullptr};
+  int client_id;
+  PyObject* pos_obj = Py_None;
+  PyObject* vel_obj = Py_None;
+  int count = 10;
+  float scale = 1.0f;
+  float spread = 1.0f;
+  const char* chunk_type_str = "rock";
+  const char* emit_type_str = "chunks";
+  const char* tendril_type_str = "smoke";
+  if (!PyArg_ParseTupleAndKeywords(
+          args, keywds, "iO|Oiffsss", const_cast<char**>(kwlist), &client_id,
+          &pos_obj, &vel_obj, &count, &scale, &spread, &chunk_type_str,
+          &emit_type_str, &tendril_type_str)) {
+    return nullptr;
+  }
+  ConnectionToClient* conn = GetConnectedClientOrThrow_(client_id);
+
+  std::vector<float> pos = Python::GetFloats(pos_obj);
+  if (pos.size() != 3) {
+    throw Exception("Expected 3 floats for position.", PyExcType::kValue);
+  }
+  float vx = 0.0f;
+  float vy = 0.0f;
+  float vz = 0.0f;
+  if (vel_obj != Py_None) {
+    std::vector<float> vel = Python::GetFloats(vel_obj);
+    if (vel.size() != 3) {
+      throw Exception("Expected 3 floats for velocity.", PyExcType::kValue);
+    }
+    vx = vel[0];
+    vy = vel[1];
+    vz = vel[2];
+  }
+
+  base::BGDynamicsChunkType chunk_type;
+  if (!strcmp(chunk_type_str, "rock")) {
+    chunk_type = base::BGDynamicsChunkType::kRock;
+  } else if (!strcmp(chunk_type_str, "ice")) {
+    chunk_type = base::BGDynamicsChunkType::kIce;
+  } else if (!strcmp(chunk_type_str, "slime")) {
+    chunk_type = base::BGDynamicsChunkType::kSlime;
+  } else if (!strcmp(chunk_type_str, "metal")) {
+    chunk_type = base::BGDynamicsChunkType::kMetal;
+  } else if (!strcmp(chunk_type_str, "spark")) {
+    chunk_type = base::BGDynamicsChunkType::kSpark;
+  } else if (!strcmp(chunk_type_str, "splinter")) {
+    chunk_type = base::BGDynamicsChunkType::kSplinter;
+  } else if (!strcmp(chunk_type_str, "sweat")) {
+    chunk_type = base::BGDynamicsChunkType::kSweat;
+  } else {
+    throw Exception(
+        "Invalid chunk type: '" + std::string(chunk_type_str) + "'.",
+        PyExcType::kValue);
+  }
+
+  base::BGDynamicsTendrilType tendril_type;
+  if (!strcmp(tendril_type_str, "smoke")) {
+    tendril_type = base::BGDynamicsTendrilType::kSmoke;
+  } else if (!strcmp(tendril_type_str, "thin_smoke")) {
+    tendril_type = base::BGDynamicsTendrilType::kThinSmoke;
+  } else if (!strcmp(tendril_type_str, "ice")) {
+    tendril_type = base::BGDynamicsTendrilType::kIce;
+  } else {
+    throw Exception(
+        "Invalid tendril type: '" + std::string(tendril_type_str) + "'.",
+        PyExcType::kValue);
+  }
+
+  base::BGDynamicsEmitType emit_type;
+  if (!strcmp(emit_type_str, "chunks")) {
+    emit_type = base::BGDynamicsEmitType::kChunks;
+  } else if (!strcmp(emit_type_str, "stickers")) {
+    emit_type = base::BGDynamicsEmitType::kStickers;
+  } else if (!strcmp(emit_type_str, "tendrils")) {
+    emit_type = base::BGDynamicsEmitType::kTendrils;
+  } else if (!strcmp(emit_type_str, "distortion")) {
+    emit_type = base::BGDynamicsEmitType::kDistortion;
+  } else if (!strcmp(emit_type_str, "flag_stand")) {
+    emit_type = base::BGDynamicsEmitType::kFlagStand;
+  } else if (!strcmp(emit_type_str, "fairydust")) {
+    emit_type = base::BGDynamicsEmitType::kFairyDust;
+  } else {
+    throw Exception("Invalid emit type: '" + std::string(emit_type_str) + "'.",
+                    PyExcType::kValue);
+  }
+
+  base::BGDynamicsEmission e;
+  e.emit_type = emit_type;
+  e.position = Vector3f(pos[0], pos[1], pos[2]);
+  e.velocity = Vector3f(vx, vy, vz);
+  e.count = count;
+  e.scale = scale;
+  e.spread = spread;
+  e.chunk_type = chunk_type;
+  e.tendril_type = tendril_type;
+
+  SessionStream out(nullptr, false);
+  out.EmitBGDynamics(e);
+  std::vector<uint8_t> msg = out.GetOutMessage();
+  if (!msg.empty()) {
+    conn->SendReliableMessage(msg);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyEmitClientFxDef = {
+    "emit_client_fx",              // name
+    (PyCFunction)PyEmitClientFx,   // method
+    METH_VARARGS | METH_KEYWORDS,  // flags
+
+    "emit_client_fx(client_id: int, position: Sequence[float],\n"
+    "               velocity: Sequence[float] | None = None,\n"
+    "               count: int = 10, scale: float = 1.0, spread: float = 1.0,\n"
+    "               chunk_type: str = 'rock', emit_type: str = 'chunks',\n"
+    "               tendril_type: str = 'smoke') -> None\n"
+    "\n"
+    "Emit BGDynamics particle effects visible only to the specified client.",
+};
+
+// -------------------------- client_camera_shake ------------------------------
+
+static auto PyClientCameraShake(PyObject* self, PyObject* args,
+                                PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  float intensity = 1.0f;
+  static const char* kwlist[] = {"client_id", "intensity", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i|f",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &intensity)) {
+    return nullptr;
+  }
+  ConnectionToClient* conn = GetConnectedClientOrThrow_(client_id);
+  SessionStream out(nullptr, false);
+  out.EmitCameraShake(intensity);
+  std::vector<uint8_t> msg = out.GetOutMessage();
+  if (!msg.empty()) {
+    conn->SendReliableMessage(msg);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyClientCameraShakeDef = {
+    "client_camera_shake",             // name
+    (PyCFunction)PyClientCameraShake,  // method
+    METH_VARARGS | METH_KEYWORDS,      // flags
+
+    "client_camera_shake(client_id: int, intensity: float = 1.0) -> None\n"
+    "\n"
+    "Trigger a camera shake effect visible only to the specified client.",
 };
 
 // Wrap a serialized bacommon.hostui.Message as a host-ui jmessage.
@@ -1526,7 +1894,11 @@ auto PythonMethodsNetworking::GetMethods() -> std::vector<PyMethodDef> {
       PyGetClientSideSessionDef,
       PyGetSideSessionCountDef,
       PyGetSideSessionClientsDef,
-      PySendClientScreenMessageDef,
+      PyNewClientNodeDef,
+      PySetClientNodeAttrsDef,
+      PyDeleteClientNodeDef,
+      PyEmitClientFxDef,
+      PyClientCameraShakeDef,
       PyHostUISendToClientDef,
       PyHostUISendToHostDef,
       PyGetConnectionToHostInfoDef,
