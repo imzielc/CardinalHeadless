@@ -3,18 +3,172 @@
 #include "ballistica/ui_v1/widget/button_widget.h"
 
 #include <algorithm>
+#include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 
 #include "ballistica/base/assets/assets.h"
 #include "ballistica/base/audio/audio.h"
 #include "ballistica/base/graphics/component/empty_component.h"
 #include "ballistica/base/graphics/component/simple_component.h"
+#include "ballistica/base/graphics/text/text_graphics.h"
+#include "ballistica/base/input/input.h"
 #include "ballistica/base/python/support/python_context_call.h"
 #include "ballistica/base/support/app_timer.h"
+#include "ballistica/base/support/lang_str.h"
 #include "ballistica/base/ui/ui.h"
 #include "ballistica/shared/generic/utils.h"
+#include "ballistica/ui_v1/widget/depiction_slot.h"
 
 namespace ballistica::ui_v1 {
+
+/// A standard-disabled button's body grey, as a multiple of its color's
+/// luminance.
+constexpr float kDisabledBodyGreyScale{0.85f};
+
+/// A standard-disabled button's icon alpha, as a multiple of its own.
+constexpr float kDisabledIconAlphaScale{0.4f};
+
+/// Label margin at each side for a centered label, without clean-layout
+/// (legacy buttons; these fit their labels sideways only, at a fixed
+/// margin, as they always have).
+constexpr float kTextSideMargin{15.0f};
+
+/// With clean-layout (doc-ui buttons), every label margin is a fixed
+/// amount or a fraction of our size along its axis, whichever is
+/// smaller. Our backing art stretches to our size on each axis, so its
+/// visible edge does too: the fraction keeps small buttons' labels clear
+/// of it without eating most of their space, and the fixed amounts keep
+/// normal and large buttons as they were (and aligned labels in buttons
+/// of differing widths lined up). A label wider or taller than what's
+/// left shrinks to fit. A label's height for this counts row spacing
+/// (32 per line) for all but its last line, and just a capital letter's
+/// height for that (base::kTextCapHeight): row spacing's room for
+/// descenders and accents is what the margin is for, and counting it in
+/// full squashes short single-line labels in small buttons for nothing.
+/// (So the vertical fraction is the larger: it must hold those, which
+/// hang about a third of a cap height beyond the capitals.)
+constexpr float kFitTextMarginFraction{0.1f};
+constexpr float kFitTextVertMarginFraction{0.2f};
+constexpr float kFitTextSideMargin{20.0f};
+constexpr float kFitTextVertMargin{12.0f};
+
+/// How a standard button style's art mesh is placed. With clean-layout
+/// its quad is scaled by fit_scale about fit_center (fractions of our
+/// size), which puts its visible art exactly on our bounds; legacy
+/// placement instead grows our bounds by the fixed borders (so the art
+/// overhangs them by amounts that don't scale with the button).
+struct ButtonArtGeometry {
+  float fit_center_x;
+  float fit_center_y;
+  float fit_scale_x;
+  float fit_scale_y;
+  float border_l;
+  float border_r;
+  float border_b;
+  float border_t;
+};
+constexpr ButtonArtGeometry kSmallArt{0.5f,  0.49f, 1.158f, 1.16f,
+                                      10.0f, 14.0f, 9.0f,   5.0f};
+constexpr ButtonArtGeometry kBackSmallArt{0.624f, 0.488f, 1.35f, 1.28f,
+                                          10.0f,  14.0f,  9.0f,  5.0f};
+constexpr ButtonArtGeometry kSquareArt{0.521f, 0.495f, 1.155f, 1.169f,
+                                       6.0f,   9.0f,   6.0f,   6.0f};
+
+/// The box (left, bottom, width, height) legacy placement draws a
+/// style's visible art over: what a clean-layout button's bounds would
+/// be for the same art.
+struct ArtBox {
+  float l;
+  float b;
+  float w;
+  float h;
+};
+static auto LegacyArtBox(const ButtonArtGeometry& art, float width,
+                         float height) -> ArtBox {
+  float quad_w = width + art.border_l + art.border_r;
+  float quad_h = height + art.border_b + art.border_t;
+  float quad_cx = (width - art.border_l + art.border_r) * 0.5f;
+  float quad_cy = (height - art.border_b + art.border_t) * 0.5f;
+  float art_w = quad_w / art.fit_scale_x;
+  float art_h = quad_h / art.fit_scale_y;
+  return {quad_cx - art.fit_center_x * art_w,
+          quad_cy - art.fit_center_y * art_h, art_w, art_h};
+}
+
+/// Where a centered label sits in a small-style button, as fractions of
+/// its visible art's box: our bounds with clean-layout; with legacy
+/// placement, the box its art covers there (LegacyArtBox()), so both
+/// look the same. That art's shading (a thicker, darker rim at its
+/// right and bottom) makes a label at its true center read as low and
+/// to the right; this shifts it up and left so it reads as centered.
+/// (The doc-ui glyphs test page mirrors these; keep it in sync.)
+constexpr float kSmallFitLabelCenterX{0.47f};
+constexpr float kSmallFitLabelCenterY{0.545f};
+
+/// The same for back-small-style buttons (the arrow-shaped backing).
+constexpr float kBackSmallFitLabelCenterX{0.52f};
+constexpr float kBackSmallFitLabelCenterY{0.5f};
+
+/// The same for square-style buttons. X was tuned on the close X, which
+/// is centered in its glyph. Y was 0.53 from that too, but that lifted
+/// labels in large square buttons visibly high (Eric, 2026-10-26).
+constexpr float kSquareFitLabelCenterX{0.49f};
+constexpr float kSquareFitLabelCenterY{0.5f};
+
+/// A style's art geometry and centered-label spot (see above), for the
+/// styles that have one.
+struct LabelFit {
+  const ButtonArtGeometry* art;
+  float x;
+  float y;
+};
+static auto LabelFitForStyle(ButtonWidget::Style style)
+    -> std::optional<LabelFit> {
+  switch (style) {
+    case ButtonWidget::Style::kSmall:
+      return LabelFit{&kSmallArt, kSmallFitLabelCenterX, kSmallFitLabelCenterY};
+    case ButtonWidget::Style::kBackSmall:
+      return LabelFit{&kBackSmallArt, kBackSmallFitLabelCenterX,
+                      kBackSmallFitLabelCenterY};
+    case ButtonWidget::Style::kSquare:
+      return LabelFit{&kSquareArt, kSquareFitLabelCenterX,
+                      kSquareFitLabelCenterY};
+    default:
+      return std::nullopt;
+  }
+}
+
+/// Distance from our edge to a left/right-aligned label (with
+/// clean-layout, at most kFitTextMarginFraction of our width).
+constexpr float kAlignedTextInset{20.0f};
+
+/// Gap between our right edge and an accessory glyph's area.
+constexpr float kAccessoryEdgeInset{8.0f};
+
+/// Width of the area an accessory glyph is centered in.
+constexpr float kAccessoryWidth{36.0f};
+
+/// Everything at our right end given over to an accessory; the label
+/// stops here.
+constexpr float kAccessoryRegion{kAccessoryEdgeInset + kAccessoryWidth};
+
+/// Scale an accessory glyph draws at.
+constexpr float kAccessoryScale{0.69f};
+
+/// With clean-layout, buttons shorter than this shrink their accessory
+/// (glyph and region together) in proportion, so a small popup-menu
+/// button keeps room for its label; taller ones get it at full size.
+/// (Doc-ui choice-row buttons are this tall.)
+constexpr float kAccessoryFullSizeHeight{46.0f};
+
+auto ButtonWidget::AccessoryScale_() const -> float {
+  if (!clean_layout_) {
+    return 1.0f;
+  }
+  return std::clamp(height_ / kAccessoryFullSizeHeight, 0.0f, 1.0f);
+}
 
 ButtonWidget::ButtonWidget()
     : birth_time_millisecs_{
@@ -28,6 +182,42 @@ ButtonWidget::ButtonWidget()
 }
 
 ButtonWidget::~ButtonWidget() = default;
+
+void ButtonWidget::SetRole(Role role, const Vector3f* color,
+                           const Vector4f* text_color) {
+  role_ = role;
+  role_color_set_ = (color != nullptr);
+  if (color) {
+    role_color_ = *color;
+  }
+  role_text_color_set_ = (text_color != nullptr);
+  if (text_color) {
+    role_text_color_ = *text_color;
+  }
+}
+
+auto ButtonWidget::BodyColor_() const -> Vector3f {
+  if (!color_set_ && role_color_set_) {
+    return role_color_;
+  }
+  return {color_red_, color_green_, color_blue_};
+}
+
+auto ButtonWidget::LabelColor_() const -> Vector4f {
+  // Our role's label color only goes with its body color: a button with
+  // a color of its own keeps the label color that goes with that.
+  if (!text_color_set_ && !color_set_ && role_text_color_set_) {
+    return role_text_color_;
+  }
+  return {text_color_r_, text_color_g_, text_color_b_, text_color_a_};
+}
+
+auto ButtonWidget::GetDepictionSlot() -> DepictionSlot& {
+  if (!depiction_slot_) {
+    depiction_slot_ = std::make_unique<DepictionSlot>();
+  }
+  return *depiction_slot_;
+}
 
 void ButtonWidget::SetTextResScale(float val) { text_->set_res_scale(val); }
 
@@ -44,6 +234,36 @@ void ButtonWidget::SetText(const std::string& text_in) {
   // Also cache our current text width; don't want to calc this with each draw
   // (especially now that we may have to ask the OS to do it).
   text_width_dirty_ = true;
+}
+
+void ButtonWidget::SetLangStr(std::shared_ptr<const base::LangStr> val) {
+  text_->SetLangStr(std::move(val));
+  text_width_dirty_ = true;
+}
+
+void ButtonWidget::SetAccessory(Accessory val) {
+  accessory_ = val;
+  switch (val) {
+    case Accessory::kNone:
+      accessory_text_.Clear();
+      break;
+    case Accessory::kPopup:
+      accessory_text_ = Object::New<TextWidget>();
+      accessory_text_->SetLiteral(true);
+      accessory_text_->SetVAlign(TextWidget::VAlign::kCenter);
+      accessory_text_->SetHAlign(TextWidget::HAlign::kCenter);
+      accessory_text_->SetWidth(0.0f);
+      accessory_text_->SetHeight(0.0f);
+
+      accessory_text_->SetText(
+          g_base->assets->CharStr(base::SpecialChar::kPopupIcon));
+      break;
+  }
+}
+
+void ButtonWidget::SetTextHAlign(TextWidget::HAlign val) {
+  text_h_align_ = val;
+  text_->SetHAlign(val);
 }
 
 void ButtonWidget::SetTexture(base::TextureAsset* val) { texture_ = val; }
@@ -128,7 +348,7 @@ auto ButtonWidget::GetDrawBrightness(millisecs_t time) const -> float {
 void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
   millisecs_t current_time = pass->frame_def()->display_time_millisecs();
 
-  Vector3f tilt = 0.02f * g_base->graphics->tilt();
+  Vector3f tilt = kTiltShift * g_base->input->tilt();
   float extra_offs_x = -tilt.y;
   float extra_offs_y = tilt.x;
 
@@ -144,50 +364,158 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
 
   bool remote_icons = false;
 
-  if (icon_type_ == IconType::kCancel && device != nullptr
-      && device->IsRemoteControl()) {
+  // Start buttons always show the start icon; cancel buttons show the
+  // cancel icon unless they have one of their own.
+  bool start_icon = (role_ == Role::kStart);
+  bool cancel_icon = (role_ == Role::kCancel && !icon_.exists());
+
+  if (cancel_icon && device != nullptr && device->IsRemoteControl()) {
     remote_icons = true;
   }
 
   // Simple transition.
   millisecs_t transition =
       (birth_time_millisecs_ + transition_delay_) - current_time;
+  float transition_scale = 1.0f;
+  bool apply_scale_transform = false;
   if (transition > 0) {
-    extra_offs_x -= static_cast<float>(transition) * 4.0f / scale();
+    if (transition_type_ == TransitionType::kScale) {
+      // Fixed 150ms scale-up at the tail of the transition window
+      // (quadratic ease-out; decelerates as it settles at 1.0).
+      constexpr float kScaleDurationMs = 150.0f;
+      float t = std::max(
+          0.0f, 1.0f - static_cast<float>(transition) / kScaleDurationMs);
+      transition_scale = 1.0f - (1.0f - t) * (1.0f - t);
+      apply_scale_transform = true;
+    } else {
+      extra_offs_x -= static_cast<float>(transition) * 4.0f / scale();
+    }
   }
 
+  // Push a scaled-around-center transform if we're mid scale-in.
+  if (apply_scale_transform) {
+    base::EmptyComponent c(pass);
+    c.SetTransparent(draw_transparent);
+    c.PushTransform();
+    float cx = width_ * 0.5f;
+    float cy = height_ * 0.5f;
+    c.Translate(cx, cy, 0.0f);
+    c.Scale(transition_scale, transition_scale, 1.0f);
+    c.Translate(-cx, -cy, 0.0f);
+    c.Submit();
+  }
+
+  bool apply_rotate_transform = (rotate_ != 0.0f);
+  if (apply_rotate_transform) {
+    base::EmptyComponent c(pass);
+    c.SetTransparent(draw_transparent);
+    c.PushTransform();
+    float cx = width_ * 0.5f;
+    float cy = height_ * 0.5f;
+    c.Translate(cx, cy, 0.0f);
+    c.Rotate(rotate_, 0, 0, 1);
+    c.Translate(-cx, -cy, 0.0f);
+    c.Submit();
+  }
+
+  // A time-varying label (a live countdown) changes width as it ticks.
+  if (text_->IsTimeVarying()) {
+    text_width_dirty_ = true;
+  }
   if (text_width_dirty_) {
-    text_width_ = text_->GetTextWidth();
-    text_width_dirty_ = false;
+    // Empty while OS-span measures warm in the background; stay dirty
+    // and keep using our previous width until the value lands (the
+    // label's own drawing defers in that state too).
+    if (auto text_width = text_->TryGetTextWidth()) {
+      text_width_ = *text_width;
+      text_width_dirty_ = false;
+    }
+    // (Height needs no measuring, so it's simply current whenever we
+    // get here.)
+    text_height_ = text_->GetTextHeight();
   }
 
   float string_scale = text_scale_;
 
   bool string_too_small_to_draw = false;
 
+  // The horizontal span our label (plus any icon) lives in. A centered
+  // label keeps its margins; an aligned one hugs its edge; an accessory
+  // takes over the right end. With clean-layout, each is capped at a
+  // fraction of our width and the accessory shrinks on short buttons
+  // (see kFitTextMarginFraction and kAccessoryFullSizeHeight).
+  bool text_centered = text_h_align_ == TextWidget::HAlign::kCenter;
+  float width_cap = width_ * kFitTextMarginFraction;
+  float side_margin =
+      clean_layout_ ? std::min(kFitTextSideMargin, width_cap) : kTextSideMargin;
+  float aligned_inset = clean_layout_ ? std::min(kAlignedTextInset, width_cap)
+                                      : kAlignedTextInset;
+  float accessory_scale = AccessoryScale_();
+  float text_span_l = text_centered ? side_margin : aligned_inset;
+  float text_span_r = width_
+                      - (accessory_ != Accessory::kNone
+                             ? kAccessoryRegion * accessory_scale
+                             : (text_centered ? side_margin : aligned_inset));
+  float icon_width = show_icons ? 34.0f * icon_scale_ : 0.0f;
+
   // We should only need this in our transparent pass.
   float string_width;
   if (draw_transparent) {
     string_width = std::max(0.0001f, text_width_);
 
-    // Account for our icon if we have it.
-    float s_width_available = std::max(30.0f, width_ - 30);
-    if (show_icons) {
-      s_width_available -= (34.0f * icon_scale_);
-    }
-
-    if ((string_width * string_scale) > s_width_available) {
-      float squish_scale = s_width_available / (string_width * string_scale);
-      if (squish_scale < 0.2f) {
-        string_too_small_to_draw = true;
+    // Shrink the label to fit an available extent. Whatever the
+    // caller's numbers (a tiny button, an oversized icon), the
+    // available space is held positive so the scale never goes to
+    // zero or negative; a label squished past readability just
+    // stops drawing.
+    auto fit = [&string_scale, &string_too_small_to_draw](float extent,
+                                                          float available) {
+      available = std::max(1.0f, available);
+      if (extent > 0.0f && (extent * string_scale) > available) {
+        float squish_scale = available / (extent * string_scale);
+        if (squish_scale < 0.2f) {
+          string_too_small_to_draw = true;
+        }
+        string_scale *= squish_scale;
       }
-      string_scale *= squish_scale;
+    };
+
+    if (clean_layout_) {
+      // Sideways, accounting for our icon if we have it; then the same
+      // vertically (see kFitTextMarginFraction).
+      fit(string_width, text_span_r - text_span_l - icon_width);
+      float vert_margin =
+          std::min(kFitTextVertMargin, height_ * kFitTextVertMarginFraction);
+      fit(text_height_ - base::kTextRowHeight + base::kTextCapHeight,
+          height_ - 2.0f * vert_margin);
+    } else {
+      // Legacy: sideways only, accounting for our icon if we have it,
+      // and never squeezing below a fixed minimum span.
+      fit(string_width,
+          std::max(30.0f, text_span_r - text_span_l) - icon_width);
     }
   } else {
     string_width = 0.0f;  // Shouldn't be used.
   }
 
   float mult = GetMult(current_time);
+
+  // Standard-disabled buttons draw greyed: our body goes grey at roughly
+  // its own brightness (so the default green lands near the (0.5, 0.5,
+  // 0.5) hand-rolled disabled buttons have long used), icons fade, and
+  // our label takes TextWidget's disabled look (set further down).
+  bool disabled_look = StandardDisabled_();
+  Vector3f body_color{BodyColor_()};
+  float color_r{body_color.x};
+  float color_g{body_color.y};
+  float color_b{body_color.z};
+  float icon_alpha{icon_color_alpha_};
+  if (disabled_look) {
+    float grey = kDisabledBodyGreyScale
+                 * (0.3f * color_r + 0.59f * color_g + 0.11f * color_b);
+    color_r = color_g = color_b = grey;
+    icon_alpha *= kDisabledIconAlphaScale;
+  }
 
   {
     float l = 0;
@@ -229,6 +557,36 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
       }
     }
 
+    // A depiction stands in for our body (texture or standard art); our
+    // label and icon still draw over it. Our transforms are already
+    // pushed, and our own look (brightness, disabled) is its host state.
+    bool draw_depiction = depiction_slot_ && depiction_slot_->active();
+    if (draw_depiction) {
+      DepictionSlot::DrawArgs args;
+      args.owner = this;
+      args.pass = pass;
+      args.transparent = draw_transparent;
+      // Standing in for a custom texture, we take the box that texture
+      // draws to: without clean-layout that overhangs our bounds by 4%
+      // a side (see below), and art authored for it (the toolbar
+      // chests) should come out the same size either way.
+      float dep_border_x{};
+      float dep_border_y{};
+      if (texture_.exists() && !clean_layout_) {
+        dep_border_x = 0.04f * width_;
+        dep_border_y = 0.04f * height_;
+      }
+      args.width = width_ + 2.0f * dep_border_x;
+      args.height = height_ + 2.0f * dep_border_y;
+      args.offset_x = extra_offs_x - dep_border_x;
+      args.offset_y = extra_offs_y - dep_border_y;
+      args.brightness = mult;
+      args.opacity = opacity_;
+      args.disabled = disabled_look;
+      args.mask_texture = mask_texture_.get();
+      depiction_slot_->Draw(args);
+    }
+
     if (do_draw_mesh) {
       base::SimpleComponent c(pass);
       c.SetTransparent(draw_transparent);
@@ -244,8 +602,16 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
                     "no opaque meshes.");
         opacity = 1.0f;
       }
-      c.SetColor(mult * color_red_, mult * color_green_, mult * color_blue_,
-                 opacity);
+      // Premultiply rgb by opacity for premultiplied textures so faded/
+      // transparent buttons composite 'over' under premult blend instead of
+      // staying full-brightness (premult blend adds rgb directly rather than
+      // weighting it by alpha). Straight-alpha textures (and untextured
+      // buttons, which force opacity to 1.0 above) keep raw rgb and fade via
+      // alpha as before.
+      float omul =
+          (texture_.exists() && texture_->premultiplied()) ? opacity : 1.0f;
+      c.SetColor(mult * color_r * omul, mult * color_g * omul,
+                 mult * color_b * omul, opacity);
       if (flatness_ != 0.0f) {
         c.SetFlatness(flatness_);
       }
@@ -262,7 +628,7 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
       // Custom button texture.
       if (texture_.exists()) {
         if (!custom_mesh.exists()) {
-          mesh = g_base->assets->SysMesh(base::SysMeshID::kImage1x1);
+          mesh = g_ui_v1->assets().image1x1.get();
         } else {
           mesh = custom_mesh.get();
         }
@@ -276,6 +642,8 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
                                tint_color_blue_);
             c.SetColorizeColor2(tint2_color_red_, tint2_color_green_,
                                 tint2_color_blue_);
+            c.SetColorizeColor3(tint3_color_red_, tint3_color_green_,
+                                tint3_color_blue_);
           }
           c.SetMaskTexture(mask_texture_.get());
         } else {
@@ -284,7 +652,7 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
         l_border = r_border = 0.04f * width_;
         b_border = t_border = 0.04f * height_;
 
-        if (better_bg_fit_) {
+        if (clean_layout_) {
           // Just fit exactly to the widget bounds. If we need adjustments
           // we can expose args.
           bg_scale_center_x = 0.5f;
@@ -296,8 +664,8 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
 
       } else {
         // Standard button texture.
-        base::SysMeshID mesh_id;
-        base::SysTextureID tex_id;
+        base::MeshAsset* mesh_asset;
+        base::TextureAsset* tex_asset;
 
         // Regular style means pick based on our aspect ratio.
         if (style_ == Style::kRegular) {
@@ -314,10 +682,11 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
 
         switch (style_) {
           case Style::kBack: {
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent ? base::SysMeshID::kButtonBackTransparent
-                                       : base::SysMeshID::kButtonBackOpaque;
-            if (better_bg_fit_) {
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_back_transparent.get()
+                             : g_ui_v1->assets().button_back_opaque.get();
+            if (clean_layout_) {
               bg_scale_center_x = 0.523f;
               bg_scale_center_y = 0.46f;
               bg_scale_x = 1.01f;
@@ -332,29 +701,31 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             break;
           }
           case Style::kBackSmall: {
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonBackSmallTransparent
-                          : base::SysMeshID::kButtonBackSmallOpaque;
-            if (better_bg_fit_) {
-              bg_scale_center_x = 0.624f;
-              bg_scale_center_y = 0.488f;
-              bg_scale_x = 1.35f;
-              bg_scale_y = 1.28f;
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset =
+                draw_transparent
+                    ? g_ui_v1->assets().button_back_small_transparent.get()
+                    : g_ui_v1->assets().button_back_small_opaque.get();
+            if (clean_layout_) {
+              bg_scale_center_x = kBackSmallArt.fit_center_x;
+              bg_scale_center_y = kBackSmallArt.fit_center_y;
+              bg_scale_x = kBackSmallArt.fit_scale_x;
+              bg_scale_y = kBackSmallArt.fit_scale_y;
               do_draw_better_fit = true;
             } else {
-              l_border = 10;
-              r_border = 14;
-              b_border = 9;
-              t_border = 5;
+              l_border = kBackSmallArt.border_l;
+              r_border = kBackSmallArt.border_r;
+              b_border = kBackSmallArt.border_b;
+              t_border = kBackSmallArt.border_t;
             }
             break;
           }
           case Style::kTab: {
-            tex_id = base::SysTextureID::kUIAtlas2;
-            mesh_id = draw_transparent ? base::SysMeshID::kButtonTabTransparent
-                                       : base::SysMeshID::kButtonTabOpaque;
-            if (better_bg_fit_) {
+            tex_asset = g_ui_v1->assets().ui_atlas2.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_tab_transparent.get()
+                             : g_ui_v1->assets().button_tab_opaque.get();
+            if (clean_layout_) {
               bg_scale_center_x = 0.5f;
               bg_scale_center_y = 0.5f;
               bg_scale_x = 1.04f;
@@ -369,28 +740,28 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             break;
           }
           case Style::kSquare: {
-            tex_id = base::SysTextureID::kButtonSquare;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonSquareTransparent
-                          : base::SysMeshID::kButtonSquareOpaque;
-            if (better_bg_fit_) {
-              bg_scale_center_x = 0.521f;
-              bg_scale_center_y = 0.495f;
-              bg_scale_x = 1.155f;
-              bg_scale_y = 1.169f;
+            tex_asset = g_ui_v1->assets().button_square.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_square_transparent.get()
+                             : g_ui_v1->assets().button_square_opaque.get();
+            if (clean_layout_) {
+              bg_scale_center_x = kSquareArt.fit_center_x;
+              bg_scale_center_y = kSquareArt.fit_center_y;
+              bg_scale_x = kSquareArt.fit_scale_x;
+              bg_scale_y = kSquareArt.fit_scale_y;
               do_draw_better_fit = true;
             } else {
-              l_border = 6;
-              r_border = 9;
-              b_border = 6;
-              t_border = 6;
+              l_border = kSquareArt.border_l;
+              r_border = kSquareArt.border_r;
+              b_border = kSquareArt.border_b;
+              t_border = kSquareArt.border_t;
             }
 
             break;
           }
           case Style::kSquareWide: {
-            tex_id = base::SysTextureID::kButtonSquareWide;
-            mesh_id = base::SysMeshID::kImage1x1;
+            tex_asset = g_ui_v1->assets().button_square_wide.get();
+            mesh_asset = g_ui_v1->assets().image1x1.get();
             do_draw = draw_transparent;
 
             bg_scale_center_x = 0.505f;
@@ -402,11 +773,11 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             break;
           }
           case Style::kLarger: {
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonLargerTransparent
-                          : base::SysMeshID::kButtonLargerOpaque;
-            if (better_bg_fit_) {
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_larger_transparent.get()
+                             : g_ui_v1->assets().button_larger_opaque.get();
+            if (clean_layout_) {
               bg_scale_center_x = 0.506f;
               bg_scale_center_y = 0.47f;
               bg_scale_x = 1.055f;
@@ -421,11 +792,11 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             break;
           }
           case Style::kLarge: {
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonLargeTransparent
-                          : base::SysMeshID::kButtonLargeOpaque;
-            if (better_bg_fit_) {
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_large_transparent.get()
+                             : g_ui_v1->assets().button_large_opaque.get();
+            if (clean_layout_) {
               bg_scale_center_x = 0.503f;
               bg_scale_center_y = 0.452f;
               bg_scale_x = 1.06f;
@@ -440,11 +811,11 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             break;
           }
           case Style::kMedium: {
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonMediumTransparent
-                          : base::SysMeshID::kButtonMediumOpaque;
-            if (better_bg_fit_) {
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_medium_transparent.get()
+                             : g_ui_v1->assets().button_medium_opaque.get();
+            if (clean_layout_) {
               bg_scale_center_x = 0.5f;
               bg_scale_center_y = 0.48f;
               bg_scale_x = 1.05f;
@@ -462,29 +833,29 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
 
           default: {
             assert(style_ == Style::kSmall);
-            tex_id = base::SysTextureID::kUIAtlas;
-            mesh_id = draw_transparent
-                          ? base::SysMeshID::kButtonSmallTransparent
-                          : base::SysMeshID::kButtonSmallOpaque;
-            if (better_bg_fit_) {
-              bg_scale_center_x = 0.5f;
-              bg_scale_center_y = 0.49f;
-              bg_scale_x = 1.158f;
-              bg_scale_y = 1.16f;
+            tex_asset = g_ui_v1->assets().ui_atlas.get();
+            mesh_asset = draw_transparent
+                             ? g_ui_v1->assets().button_small_transparent.get()
+                             : g_ui_v1->assets().button_small_opaque.get();
+            if (clean_layout_) {
+              bg_scale_center_x = kSmallArt.fit_center_x;
+              bg_scale_center_y = kSmallArt.fit_center_y;
+              bg_scale_x = kSmallArt.fit_scale_x;
+              bg_scale_y = kSmallArt.fit_scale_y;
               do_draw_better_fit = true;
             } else {
-              l_border = 10;
-              r_border = 14;
-              b_border = 9;
-              t_border = 5;
+              l_border = kSmallArt.border_l;
+              r_border = kSmallArt.border_r;
+              b_border = kSmallArt.border_b;
+              t_border = kSmallArt.border_t;
             }
             break;
           }
         }
-        c.SetTexture(g_base->assets->SysTexture(tex_id));
-        mesh = g_base->assets->SysMesh(mesh_id);
+        c.SetTexture(tex_asset);
+        mesh = mesh_asset;
       }
-      if (do_draw) {
+      if (do_draw && !draw_depiction) {
         if (do_draw_better_fit) {
           // This math scales properly with widget size.
           auto xf = c.ScopedTransform();
@@ -508,34 +879,35 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
       // Draw icon.
       if ((show_icons) && draw_transparent) {
         bool do_draw_icon = true;
-        if (icon_type_ == IconType::kStart) {
-          c.SetColor(1.4f * mult * (color_red_), 1.4f * mult * (color_green_),
-                     1.4f * mult * (color_blue_), 1.0f);
-          c.SetTexture(
-              g_base->assets->SysTexture(base::SysTextureID::kStartButton));
-        } else if (icon_type_ == IconType::kCancel) {
+        if (start_icon) {
+          c.SetColor(1.4f * mult * color_r, 1.4f * mult * color_g,
+                     1.4f * mult * color_b, 1.0f);
+          c.SetTexture(g_ui_v1->assets().start_button.get());
+        } else if (cancel_icon) {
           if (remote_icons) {
             c.SetColor(1.0f * mult * (1.0f), 1.0f * mult * (1.0f),
                        1.0f * mult * (1.0f), 1.0f);
-            c.SetTexture(
-                g_base->assets->SysTexture(base::SysTextureID::kBackIcon));
+            c.SetTexture(g_ui_v1->assets().back_icon.get());
           } else {
-            c.SetColor(1.5f * mult * (color_red_), 1.5f * mult * (color_green_),
-                       1.5f * mult * (color_blue_), 1.0f);
-            c.SetTexture(
-                g_base->assets->SysTexture(base::SysTextureID::kBombButton));
+            c.SetColor(1.5f * mult * color_r, 1.5f * mult * color_g,
+                       1.5f * mult * color_b, 1.0f);
+            c.SetTexture(g_ui_v1->assets().bomb_button.get());
           }
         } else if (icon_.exists()) {
-          c.SetColor(icon_color_red_
-                         * (icon_tint_ * (1.7f * mult * (color_red_))
+          // Premultiply rgb by alpha for a premultiplied icon texture so a
+          // faded icon (icon_color_alpha_ < 1) composites 'over' correctly
+          // (see docs/design/premultiplied-alpha.md).
+          float imul = icon_->premultiplied() ? icon_alpha : 1.0f;
+          c.SetColor(icon_color_red_ * imul
+                         * (icon_tint_ * (1.7f * mult * color_r)
                             + (1.0f - icon_tint_) * mult),
-                     icon_color_green_
-                         * (icon_tint_ * (1.7f * mult * (color_green_))
+                     icon_color_green_ * imul
+                         * (icon_tint_ * (1.7f * mult * color_g)
                             + (1.0f - icon_tint_) * mult),
-                     icon_color_blue_
-                         * (icon_tint_ * (1.7f * mult * (color_blue_))
+                     icon_color_blue_ * imul
+                         * (icon_tint_ * (1.7f * mult * color_b)
                             + (1.0f - icon_tint_) * mult),
-                     icon_color_alpha_);
+                     icon_alpha);
           if (!icon_->loaded()) {
             do_draw_icon = false;
           } else {
@@ -543,15 +915,29 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
           }
         } else {
           c.SetColor(1, 1, 1);
-          c.SetTexture(g_base->assets->SysTexture(base::SysTextureID::kCircle));
+          c.SetTexture(g_ui_v1->assets().circle.get());
         }
         if (do_draw_icon) {
+          // The icon sits just before the label's left edge.
+          float drawn_width = string_width * string_scale;
+          float text_left;
+          switch (text_h_align_) {
+            case TextWidget::HAlign::kLeft:
+              text_left = l + text_span_l + icon_width;
+              break;
+            case TextWidget::HAlign::kRight:
+              text_left = l + text_span_r - drawn_width;
+              break;
+            default:
+              text_left = l + (text_span_l + text_span_r) * 0.5f
+                          + icon_width * 0.5f - drawn_width * 0.5f;
+              break;
+          }
           auto xf = c.ScopedTransform();
-          c.Translate((l + r) * 0.5f + extra_offs_x
-                          - (string_width * string_scale) * 0.5f - 5.0f,
+          c.Translate(text_left - icon_width * 0.5f - 5.0f + extra_offs_x,
                       (b + t) * 0.5f + extra_offs_y, 0.001f);
           c.Scale(34.0f * icon_scale_, 34.f * icon_scale_, 1.0f);
-          c.DrawMeshAsset(g_base->assets->SysMesh(base::SysMeshID::kImage1x1));
+          c.DrawMeshAsset(g_ui_v1->assets().image1x1.get());
         }
       }
       c.Submit();
@@ -568,33 +954,114 @@ void ButtonWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
       c.Translate(1.0f * extra_offs_x, 1.0f * extra_offs_y, 0.5f);
       c.Scale(1, 1, 0.5f);
 
-      // Special case - fudge text centering for small back buttons.
-      if (style_ == Style::kBackSmall) {
-        if (better_bg_fit_) {
-          c.Translate(width_ * 0.55, height_ * 0.5f);
-        } else {
-          c.Translate(width_ * 0.4f, height_ * 0.48f);
-        }
-      } else {
-        c.Translate(width_ * 0.5f, height_ * 0.5f);
+      // Legacy (non-clean-layout) small and back-small buttons place a
+      // centered label where clean-layout ones do, relative to their
+      // art: within the box legacy placement draws the art's visible
+      // part over (see LegacyArtBox()).
+      // (Only over our style's own art: not a custom texture or a
+      // depiction standing in for it.)
+      std::optional<LabelFit> label_fit;
+      if (text_centered && !texture_.exists()
+          && !(depiction_slot_ && depiction_slot_->active())) {
+        label_fit = LabelFitForStyle(style_);
       }
-
-      // Shift over for our icon if we have it.
-      if (show_icons) {
-        c.Translate(17.0f * icon_scale_, 0, 0);
+      if (label_fit && !clean_layout_) {
+        ArtBox art = LegacyArtBox(*label_fit->art, width_, height_);
+        c.Translate(art.l + label_fit->x * art.w + icon_width * 0.5f,
+                    art.b + label_fit->y * art.h);
+      } else {
+        // Anchor per our label's alignment; an icon precedes the label.
+        float anchor_x;
+        switch (text_h_align_) {
+          case TextWidget::HAlign::kLeft:
+            anchor_x = text_span_l + icon_width;
+            break;
+          case TextWidget::HAlign::kRight:
+            anchor_x = text_span_r;
+            break;
+          default:
+            anchor_x = (text_span_l + text_span_r + icon_width) * 0.5f;
+            break;
+        }
+        float anchor_y = height_ * 0.5f;
+        if (label_fit) {
+          anchor_x += width_ * (label_fit->x - 0.5f);
+          anchor_y = height_ * label_fit->y;
+        }
+        c.Translate(anchor_x, anchor_y);
       }
       if (string_scale != 1.0f) {
         c.Scale(string_scale, string_scale);
       }
       c.Submit();
 
-      text_->set_color(mult * text_color_r_, mult * text_color_g_,
-                       mult * text_color_b_, text_color_a_);
+      Vector4f label_color{LabelColor_()};
+      text_->set_color(mult * label_color.x, mult * label_color.y,
+                       mult * label_color.z, label_color.a);
       text_->set_flatness(text_flatness_);
+      text_->SetEnabled(!disabled_look);
       text_->Draw(pass, draw_transparent);
     }
     c.Submit();
   }
+
+  // Draw our accessory glyph centered in its region at our right end.
+  if (accessory_text_.exists()) {
+    base::EmptyComponent c(pass);
+    c.SetTransparent(draw_transparent);
+    {
+      auto xf = c.ScopedTransform();
+      float accessory_scale = AccessoryScale_();
+      c.Translate(
+          width_
+              - (kAccessoryEdgeInset + kAccessoryWidth * 0.5f) * accessory_scale
+              + extra_offs_x,
+          height_ * 0.5f + extra_offs_y, 0.5f);
+      c.Scale(kAccessoryScale * accessory_scale,
+              kAccessoryScale * accessory_scale, 0.5f);
+      c.Submit();
+      Vector4f label_color{LabelColor_()};
+      accessory_text_->set_color(mult * label_color.x, mult * label_color.y,
+                                 mult * label_color.z, label_color.a);
+      accessory_text_->set_flatness(text_flatness_);
+      accessory_text_->SetEnabled(!disabled_look);
+      accessory_text_->Draw(pass, draw_transparent);
+    }
+    c.Submit();
+  }
+
+  if (apply_rotate_transform) {
+    base::EmptyComponent c(pass);
+    c.SetTransparent(draw_transparent);
+    c.PopTransform();
+    c.Submit();
+  }
+
+  // Pop scale-in transform we pushed at the top.
+  if (apply_scale_transform) {
+    base::EmptyComponent c(pass);
+    c.SetTransparent(draw_transparent);
+    c.PopTransform();
+    c.Submit();
+  }
+}
+
+auto ButtonWidget::RotatePointToLocal(float x, float y) const
+    -> std::pair<float, float> {
+  if (rotate_ == 0.0f) {
+    return {x, y};
+  }
+  constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+  float theta = rotate_ * kDegToRad;
+  float cx = width_ * 0.5f;
+  float cy = height_ * 0.5f;
+  float dx = x - cx;
+  float dy = y - cy;
+  float ct = cosf(theta);
+  float st = sinf(theta);
+  float nx = cx + dx * ct + dy * st;
+  float ny = cy - dx * st + dy * ct;
+  return {nx, ny};
 }
 
 auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
@@ -621,10 +1088,32 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
   right_overlap += target_extra_right_;
   left_overlap += target_extra_left_;
 
+  // Our whole box (plus those overlaps), or with depiction_hit_area
+  // set, just what our depiction covers (grown to a minimum size and
+  // kept within that box).
+  float hit_l{-left_overlap};
+  float hit_r{width_ + right_overlap};
+  float hit_b{-bottom_overlap};
+  float hit_t{height_ + top_overlap};
+  if (depiction_hit_area_ && depiction_slot_) {
+    if (auto content = depiction_slot_->GetContentBox(width_, height_)) {
+      float cx = content->x + content->width * 0.5f;
+      float cy = content->y + content->height * 0.5f;
+      float half_w = 0.5f * std::max(content->width, kMinDepictionHitSize);
+      float half_h = 0.5f * std::max(content->height, kMinDepictionHitSize);
+      hit_l = std::max(hit_l, cx - half_w);
+      hit_r = std::min(hit_r, cx + half_w);
+      hit_b = std::max(hit_b, cy - half_h);
+      hit_t = std::min(hit_t, cy + half_h);
+    }
+  }
+  auto in_target = [hit_l, hit_r, hit_b, hit_t](float x, float y) {
+    return x >= hit_l && x < hit_r && y >= hit_b && y < hit_t;
+  };
+
   switch (m.type) {
     case base::WidgetMessage::Type::kMouseMove: {
-      float x = m.fval1;
-      float y = m.fval2;
+      auto [x, y] = RotatePointToLocal(m.fval1, m.fval2);
       bool claimed = (m.fval3 > 0.0f);
       [[maybe_unused]] auto old_hover{hover_};
 
@@ -634,8 +1123,7 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
         if (pressed_) {
           claimed = true;
         }
-        hover_ = (x >= -left_overlap && x < width_ + right_overlap
-                  && y >= -bottom_overlap && y < height_ + top_overlap);
+        hover_ = in_target(x, y);
       }
       if (hover_) {
         claimed = true;
@@ -644,10 +1132,24 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
       return claimed;
     }
     case base::WidgetMessage::Type::kMouseDown: {
-      float x = m.fval1;
-      float y = m.fval2;
-      if (enabled_ && (x >= (-left_overlap)) && (x < (width_ + right_overlap))
-          && (y >= (-bottom_overlap)) && (y < (height_ + top_overlap))) {
+      auto [x, y] = RotatePointToLocal(m.fval1, m.fval2);
+
+      // Standard-disabled: a press still selects us (we stay selectable,
+      // so a tap should do what navigating to us does) but never lights
+      // or activates us. We claim it, and so its release, which answers
+      // with an error sound. (Toolbar-behavior disabled buttons fall
+      // through below and ignore the press entirely.)
+      if (StandardDisabled_()) {
+        if (in_target(x, y)) {
+          disabled_pressed_ = true;
+          if (selectable_) {
+            GlobalSelect();
+          }
+          return true;
+        }
+        return false;
+      }
+      if (enabled_ && in_target(x, y)) {
         hover_ = true;
         pressed_ = true;
 
@@ -657,7 +1159,9 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
 
           // If we're a repeat button we trigger immediately.
           // (waiting till mouse up sort of defeats the purpose here)
-          Activate();
+          // Not via Activate(): our actions-complete waits for the
+          // release, after any repeats.
+          DoActivate();
         }
         if (selectable_) {
           GlobalSelect();
@@ -669,9 +1173,22 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
     }
     case base::WidgetMessage::Type::kMouseUp:
     case base::WidgetMessage::Type::kMouseCancel: {
-      float x = m.fval1;
-      float y = m.fval2;
+      auto [x, y] = RotatePointToLocal(m.fval1, m.fval2);
       bool claimed = (m.fval3 > 0.0f);
+
+      if (claim_release_silently_) {
+        claim_release_silently_ = false;
+        return true;
+      }
+      if (disabled_pressed_) {
+        disabled_pressed_ = false;
+        if (m.type == base::WidgetMessage::Type::kMouseUp && !claimed
+            && in_target(x, y)) {
+          g_base->audio->SafePlayBuiltinSound(
+              base::BuiltinSoundID::kAudioError);
+        }
+        return true;
+      }
 
       if (pressed_) {
         pressed_ = false;
@@ -680,16 +1197,18 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
         repeat_timer_.Clear();
 
         // For non-repeat buttons, non-claimed mouse-ups within the
-        // button region trigger the action.
+        // button region trigger the action (Activate() reports
+        // actions-complete itself).
         if (!repeat_) {
-          if (enabled_ && (x >= (0 - left_overlap))
-              && (x < (0 + width_ + right_overlap))
-              && (y >= (0 - bottom_overlap))
-              && (y < (0 + height_ + top_overlap)) && !claimed) {
+          if (enabled_ && in_target(x, y) && !claimed) {
             if (m.type == base::WidgetMessage::Type::kMouseUp) {
               Activate();
             }
           }
+        } else {
+          // A repeat button activated on the press and possibly since;
+          // the release is when its actions are complete.
+          RunActionsComplete_();
         }
         return true;  // Pressed buttons always claim mouse-ups.
       }
@@ -701,15 +1220,70 @@ auto ButtonWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
   return false;
 }
 
-void ButtonWidget::Activate() { DoActivate(); }
+void ButtonWidget::SetEnabled(bool val) {
+  // (The toolbar calls this every update, so keep the no-change case
+  // cheap.)
+  if (val == enabled_) {
+    return;
+  }
+  enabled_ = val;
+
+  // A standard-disabled button being disabled mid-press ends the press
+  // here: otherwise a held repeat-button would sound an error on every
+  // remaining repeat tick. Its actions are complete (a row may commit on
+  // that), and the release still comes to us, silently.
+  if (!enabled_ && !disabled_toolbar_button_behavior_ && pressed_) {
+    pressed_ = false;
+    hover_ = false;
+    repeat_timer_.Clear();
+    claim_release_silently_ = true;
+    base::UI::OperationContext ui_op_context;
+    RunActionsComplete_();
+    ui_op_context.Finish();
+  }
+}
+
+void ButtonWidget::Activate() {
+  // A direct activation (key/controller press, Python call) has no
+  // press sequence to wait out; its actions are complete at once.
+  DoActivate();
+  RunActionsComplete_();
+}
+
+void ButtonWidget::SetOnActionsCompleteCall(PyObject* call_obj) {
+  on_actions_complete_call_ = Object::New<base::PythonContextCall>(call_obj);
+}
+
+void ButtonWidget::RunActionsComplete_() {
+  if (!activated_since_complete_) {
+    return;
+  }
+  activated_since_complete_ = false;
+  if (auto* call = on_actions_complete_call_.get()) {
+    // Same dispatch as on_activate_call, so the two run in order.
+    if (g_base->ui->InUIOperation()) {
+      call->ScheduleInUIOperation();
+    } else {
+      call->Run();
+    }
+  }
+}
 
 void ButtonWidget::DoActivate(bool is_repeat) {
   if (!enabled_) {
-    g_core->logging->Log(
-        LogName::kBa, LogLevel::kWarning,
-        "ButtonWidget::DoActivate() called on disabled button");
+    // Standard-disabled buttons get activated like any other selectable
+    // widget (a key/controller press on one, say); say no audibly. Only
+    // toolbar-behavior ones should never be reached here.
+    if (!disabled_toolbar_button_behavior_) {
+      g_base->audio->SafePlayBuiltinSound(base::BuiltinSoundID::kAudioError);
+    } else {
+      g_core->logging->Log(
+          LogName::kBa, LogLevel::kWarning,
+          "ButtonWidget::DoActivate() called on disabled button");
+    }
     return;
   }
+  activated_since_complete_ = true;
 
   // We don't want holding down a repeat-button to keep flashing it.
   if (!is_repeat) {
@@ -717,14 +1291,7 @@ void ButtonWidget::DoActivate(bool is_repeat) {
         static_cast<millisecs_t>(g_base->logic->display_time() * 1000.0);
   }
   if (sound_enabled_) {
-    int r = rand() % 3;  // NOLINT
-    if (r == 0) {
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kSwish);
-    } else if (r == 1) {
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kSwish2);
-    } else {
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kSwish3);
-    }
+    g_ui_v1->PlaySwish();
   }
   if (auto* call = on_activate_call_.get()) {
     // If we're being activated as part of a ui-operation (a click or other

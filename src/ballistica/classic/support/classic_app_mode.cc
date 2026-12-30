@@ -4,18 +4,26 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
+#include "ballistica/base/assets/texture_asset.h"
 #include "ballistica/base/audio/audio.h"
 #include "ballistica/base/audio/audio_source.h"
+#include "ballistica/base/graphics/component/simple_component.h"
 #include "ballistica/base/graphics/graphics.h"
 #include "ballistica/base/graphics/support/frame_def.h"
+#include "ballistica/base/graphics/text/text_group.h"
 #include "ballistica/base/input/input.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/networking/network_writer.h"
 #include "ballistica/base/networking/networking.h"
 #include "ballistica/base/support/app_config.h"
+#include "ballistica/base/support/lang_str.h"
 #include "ballistica/base/support/plus_soft.h"
 #include "ballistica/base/ui/ui.h"
 #include "ballistica/classic/classic.h"
@@ -26,6 +34,7 @@
 #include "ballistica/scene_v1/connection/connection_set.h"
 #include "ballistica/scene_v1/connection/connection_to_client.h"
 #include "ballistica/scene_v1/connection/connection_to_host.h"
+#include "ballistica/scene_v1/connection/connection_to_host_udp.h"
 #include "ballistica/scene_v1/node/globals_node.h"
 #include "ballistica/scene_v1/python/scene_v1_python.h"
 #include "ballistica/scene_v1/support/client_input_device.h"
@@ -34,9 +43,10 @@
 #include "ballistica/scene_v1/support/client_session_replay.h"
 #include "ballistica/scene_v1/support/host_session.h"
 #include "ballistica/scene_v1/support/scene.h"
+#include "ballistica/scene_v1/support/scene_viewer_context.h"
 #include "ballistica/shared/foundation/event_loop.h"
 #include "ballistica/shared/foundation/macros.h"
-#include "ballistica/shared/generic/json.h"
+#include "ballistica/shared/generic/json_facade.h"
 #include "ballistica/shared/generic/utils.h"
 #include "ballistica/shared/networking/sockaddr.h"
 #include "ballistica/ui_v1/ui_v1.h"
@@ -46,27 +56,24 @@ namespace ballistica::classic {
 
 const int kMaxChatMessages{40};
 
-/// How long a kick vote lasts.
-const int kKickVoteDuration{30000};
+/// How long a host must go silent before we show the
+/// host-not-responding indicator.
+const millisecs_t kHostUnresponsiveIndicatorMillisecs{1500};
 
-/// How long everyone has to wait to start a new kick vote after a failed one.
-const int kKickVoteFailRetryDelay{60000};
+/// Drawn height (virtual units) and overlay depth of that indicator;
+/// width follows from its texture's aspect ratio.
+const float kHostUnresponsiveIndicatorHeight{180.0f};
+const float kHostUnresponsiveIndicatorZDepth{-0.06f};
 
-/// Extra delay for the initiator of a failed vote.
-const int kKickVoteFailRetryDelayInitiatorExtra{120000};
+// Budget for the json payload of a v2 host-query packet, keeping the
+// full datagram comfortably inside a single un-fragmented packet on
+// typical LANs.
+const size_t kHostQueryV2MaxJsonBytes{1400};
 
-// Minimum clients that must be present for a kick vote to count. (for
-// non-headless builds we require more votes since the host doesn't count
-// but may be playing (in a 2on2 with 3 clients, don't want 2 clients able
-// to kick).
-const int kKickVoteMinimumClients{g_buildconfig.headless_build() ? 3 : 4};
-
-struct ClassicAppMode::ScanResultsEntryPriv_ {
-  scene_v1::PlayerSpec player_spec;
-  std::string address;
-  uint32_t last_query_id{};
-  millisecs_t last_contact_time{};
-};
+// Budget for the variable-length portion (the package listing) of a
+// single requirements-response page; the envelope (version/page fields
+// etc.) rides in the headroom up to kHostQueryV2MaxJsonBytes.
+const size_t kRequirementsPageBudgetBytes{1300};
 
 base::InputDeviceDelegate* ClassicAppMode::CreateInputDeviceDelegate(
     base::InputDevice* device) {
@@ -81,9 +88,6 @@ base::InputDeviceDelegate* ClassicAppMode::CreateInputDeviceDelegate(
   return Object::NewDeferred<scene_v1::SceneV1InputDeviceDelegate>();
 }
 
-// Go with 5 minute ban.
-const int kKickBanSeconds{5 * 60};
-
 bool ClassicAppMode::IsInMainMenu() const {
   scene_v1::HostSession* hostsession =
       scene_v1::ContextRefSceneV1::FromAppForegroundContext().GetHostSession();
@@ -91,6 +95,14 @@ bool ClassicAppMode::IsInMainMenu() const {
 }
 
 static ClassicAppMode* g_classic_app_mode{};
+
+void ClassicAppMode::OnDeactivate() {
+  assert(g_base->InLogicThread());
+
+  // Our music doesn't outlive us (nor does a pending request to start
+  // some, which would otherwise kick in after we're gone).
+  SetInternalMusic(nullptr);
+}
 
 void ClassicAppMode::OnActivate() {
   assert(g_base->InLogicThread());
@@ -116,15 +128,11 @@ void ClassicAppMode::OnAppStart() { assert(g_base->InLogicThread()); }
 
 void ClassicAppMode::OnAppShutdown() {
   assert(g_base->InLogicThread());
+  CancelInternalMusicRetry_();
   connections_->Shutdown();
 }
 
-void ClassicAppMode::OnAppSuspend() {
-  assert(g_base->InLogicThread());
-
-  // App is going into background or whatnot. Kill any sockets/etc.
-  EndHostScanning();
-}
+void ClassicAppMode::OnAppSuspend() { assert(g_base->InLogicThread()); }
 
 void ClassicAppMode::OnAppUnsuspend() { assert(g_base->InLogicThread()); }
 
@@ -152,6 +160,12 @@ void ClassicAppMode::Reset_() {
   // Tear down any existing session.
   foreground_session_.Clear();
   PruneSessions_();
+
+  // Its roster goes with it (we list ourself while hosting, so it's not
+  // empty even with nobody connected). Whatever session comes next
+  // fills it back in.
+  game_roster_.clear();
+  OnGameRosterChanged_();
 
   // If all is well our sessions should all be dead at this point.
   if (g_scene_v1->session_count != 0) {
@@ -197,6 +211,9 @@ void ClassicAppMode::Reset_() {
           root_ui_chest_2_unlock_tokens_, root_ui_chest_3_unlock_tokens_,
           root_ui_chest_0_ad_allow_time_, root_ui_chest_1_ad_allow_time_,
           root_ui_chest_2_ad_allow_time_, root_ui_chest_3_ad_allow_time_);
+      root_widget->SetChestDepictions(root_ui_chest_depictions_);
+      root_widget->SetAccountDepiction(root_ui_account_depiction_);
+      root_widget->SetStoreDecoration(root_ui_store_decoration_);
       root_widget->SetHaveLiveValues(root_ui_have_live_values_);
     }
   }
@@ -213,228 +230,27 @@ void ClassicAppMode::Reset_() {
   }
 }
 
-// Note: for now we're making our host-scan network calls directly from the
-// logic thread. This is generally not a good idea since it appears that even
-// in non-blocking mode they're still blocking for 3-4ms sometimes. But for
-// now since this is only used minimally and only while in the UI I guess it's
-// ok.
-void ClassicAppMode::HostScanCycle() {
+void ClassicAppMode::SetHostingAssetPackages(
+    std::vector<std::string> packages) {
   assert(g_base->InLogicThread());
-
-  // We need to create a scanner socket - an ipv4 socket we can send out
-  // broadcast messages from.
-  if (scan_socket_ == -1) {
-    scan_socket_ = socket(AF_INET, SOCK_DGRAM, 0);
-
-    if (scan_socket_ == -1) {
-      g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                           "Error opening scan socket: "
-                               + g_core->platform->GetSocketErrorString()
-                               + ".");
-      return;
-    }
-
-    // Since this guy lives in the logic-thread we need it to not block.
-    if (!g_core->platform->SetSocketNonBlocking(scan_socket_)) {
-      g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                           "Error setting socket non-blocking.");
-      g_core->platform->CloseSocket(scan_socket_);
-      scan_socket_ = -1;
-      return;
-    }
-
-    // Bind to whatever.
-    struct sockaddr_in serv_addr{};
-    memset(&serv_addr, 0, sizeof(serv_addr));
-    serv_addr.sin_family = AF_INET;
-    serv_addr.sin_addr.s_addr = htonl(INADDR_ANY);  // NOLINT
-    serv_addr.sin_port = 0;                         // any
-    int result =
-        ::bind(scan_socket_, (struct sockaddr*)&serv_addr, sizeof(serv_addr));
-    if (result == 1) {
-      g_core->logging->Log(
-          LogName::kBaNetworking, LogLevel::kError,
-          "Error binding socket: " + g_core->platform->GetSocketErrorString()
-              + ".");
-      g_core->platform->CloseSocket(scan_socket_);
-      scan_socket_ = -1;
-      return;
-    }
-
-    // Enable broadcast on the socket.
-    BA_SOCKET_SETSOCKOPT_VAL_TYPE op_val{1};
-    result = setsockopt(scan_socket_, SOL_SOCKET, SO_BROADCAST, &op_val,
-                        sizeof(op_val));
-
-    if (result != 0) {
-      g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                           "Error enabling broadcast for scan-socket: "
-                               + g_core->platform->GetSocketErrorString()
-                               + ".");
-      g_core->platform->CloseSocket(scan_socket_);
-      scan_socket_ = -1;
-      return;
-    }
-  }
-
-  // Ok we've got a valid scanner socket. Now lets send out broadcast pings on
-  // all available networks.
-  std::vector<uint32_t> addrs = g_core->platform->GetBroadcastAddrs();
-  for (auto&& i : addrs) {
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(kDefaultPort);  // NOLINT
-    addr.sin_addr.s_addr = htonl(i);      // NOLINT
-
-    // Include our query id (so we can sort out which responses come back
-    // quickest).
-    uint8_t data[5];
-    data[0] = BA_PACKET_HOST_QUERY;
-    memcpy(data + 1, &next_scan_query_id_, 4);
-    BA_DEBUG_TIME_CHECK_BEGIN(sendto);
-    ssize_t result = sendto(
-        scan_socket_, reinterpret_cast<socket_send_data_t*>(data), sizeof(data),
-        0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    BA_DEBUG_TIME_CHECK_END(sendto, 10);
-    if (result == -1) {
-      int err = g_core->platform->GetSocketError();
-      switch (err) {  // NOLINT(hicpp-multiway-paths-covered)
-        case ENETUNREACH:
-          break;
-        default:
-          g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                               "Error on scan-socket sendto: "
-                                   + g_core->platform->GetSocketErrorString());
-      }
-    }
-  }
-  next_scan_query_id_++;
-
-  // ..and see if any responses came in from previous sends.
-  char buffer[256];
-  sockaddr_storage from{};
-  socklen_t from_size = sizeof(from);
-  while (true) {
-    BA_DEBUG_TIME_CHECK_BEGIN(recvfrom);
-    ssize_t result = recvfrom(scan_socket_, buffer, sizeof(buffer), 0,
-                              reinterpret_cast<sockaddr*>(&from), &from_size);
-    BA_DEBUG_TIME_CHECK_END(recvfrom, 10);
-
-    if (result == -1) {
-      int err = g_core->platform->GetSocketError();
-      switch (err) {  // NOLINT(hicpp-multiway-paths-covered)
-        case EWOULDBLOCK:
-          break;
-        default:
-          g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                               "Error: recvfrom error: "
-                                   + g_core->platform->GetSocketErrorString());
-          break;
-      }
-      break;
-    }
-
-    if (result > 2 && buffer[0] == BA_PACKET_HOST_QUERY_RESPONSE) {
-      // Size should be between 13 and 366 (1 byte type, 4 byte query_id, 4
-      // byte protocol_id, 1 byte id_len, 1 byte player_spec_len, 1-100 byte
-      // id, 1-255 byte player-spec).
-      if (result >= 14 && result <= 366) {
-        uint32_t protocol_version;
-        uint32_t query_id;
-
-        memcpy(&query_id, buffer + 1, 4);
-        memcpy(&protocol_version, buffer + 5, 4);
-        auto id_len = static_cast<uint32_t>(buffer[9]);
-        auto player_spec_len = static_cast<uint32_t>(buffer[10]);
-
-        if (id_len > 0 && id_len <= 100 && player_spec_len > 0
-            && player_spec_len <= 255
-            && (11 + id_len + player_spec_len == result)) {
-          char id[101];
-          char player_spec_str[256];
-          memcpy(id, buffer + 11, id_len);
-          memcpy(player_spec_str, buffer + 11 + id_len, player_spec_len);
-
-          id[id_len] = 0;
-          player_spec_str[player_spec_len] = 0;
-
-          // Add or modify an entry for this.
-          {
-            std::scoped_lock lock(scan_results_mutex_);
-
-            // Ignore if it looks like its us.
-            if (id != g_base->LocalAppInstanceUUID()) {
-              std::string key = id;
-              auto i = scan_results_.find(key);
-
-              // Make a new entry if its not there.
-              bool do_update_entry = (i == scan_results_.end()
-                                      || i->second.last_query_id != query_id);
-              if (do_update_entry) {
-                ScanResultsEntryPriv_& entry(scan_results_[key]);
-                entry.player_spec = scene_v1::PlayerSpec(player_spec_str);
-                char buffer2[256];
-                entry.address = inet_ntop(
-                    AF_INET,
-                    &((reinterpret_cast<sockaddr_in*>(&from))->sin_addr),
-                    buffer2, sizeof(buffer2));
-                entry.last_query_id = query_id;
-                entry.last_contact_time = g_core->AppTimeMillisecs();
-              }
-            }
-            PruneScanResults_();
-          }
-        } else {
-          g_core->logging->Log(
-              LogName::kBaNetworking, LogLevel::kError,
-              "Got invalid BA_PACKET_HOST_QUERY_RESPONSE packet");
-        }
-      } else {
-        g_core->logging->Log(
-            LogName::kBaNetworking, LogLevel::kError,
-            "Got invalid BA_PACKET_HOST_QUERY_RESPONSE packet");
-      }
-    }
-  }
+  std::scoped_lock lock(hosting_asset_packages_mutex_);
+  hosting_asset_packages_ = std::move(packages);
 }
 
-void ClassicAppMode::EndHostScanning() {
-  if (scan_socket_ != -1) {
-    g_core->platform->CloseSocket(scan_socket_);
-    scan_socket_ = -1;
-  }
+auto ClassicAppMode::GetHostingAssetPackages() -> std::vector<std::string> {
+  std::scoped_lock lock(hosting_asset_packages_mutex_);
+  return hosting_asset_packages_;
 }
 
-void ClassicAppMode::PruneScanResults_() {
-  millisecs_t t = g_core->AppTimeMillisecs();
-  auto i = scan_results_.begin();
-  while (i != scan_results_.end()) {
-    auto i_next = i;
-    i_next++;
-    if (t - i->second.last_contact_time > 3000) {
-      scan_results_.erase(i);
-    }
-    i = i_next;
-  }
+void ClassicAppMode::SetHostPassword(const std::string& password) {
+  assert(g_base->InLogicThread());
+  std::scoped_lock lock(host_password_mutex_);
+  host_password_ = password;
 }
 
-auto ClassicAppMode::GetScanResults()
-    -> std::vector<ClassicAppMode::ScanResultsEntry> {
-  std::vector<ScanResultsEntry> results;
-  results.resize(scan_results_.size());
-  {
-    std::scoped_lock lock(scan_results_mutex_);
-    int out_num = 0;
-    for (auto&& i : scan_results_) {
-      ScanResultsEntryPriv_& in(i.second);
-      ScanResultsEntry& out(results[out_num]);
-      out.display_string = in.player_spec.GetDisplayString();
-      out.address = in.address;
-      out_num++;
-    }
-    PruneScanResults_();
-  }
-  return results;
+auto ClassicAppMode::GetHostPassword() -> std::string {
+  std::scoped_lock lock(host_password_mutex_);
+  return host_password_;
 }
 
 auto ClassicAppMode::GetActive() -> ClassicAppMode* {
@@ -498,8 +314,15 @@ auto ClassicAppMode::GetSingleton() -> ClassicAppMode* {
 }
 
 ClassicAppMode::ClassicAppMode()
-    : game_roster_(cJSON_CreateArray()),
-      connections_(std::make_unique<scene_v1::ConnectionSet>()) {}
+    : connections_(std::make_unique<scene_v1::ConnectionSet>()) {
+  // GUI hosts offer auth to joiners that can use it (so private/LAN
+  // parties get cloud profiles when online) without ever requiring it.
+  // Server mode sets its own mode from its config; public parties
+  // switch to required.
+  if (!g_core->HeadlessMode()) {
+    client_auth_mode_ = ClientAuthMode::kOptional;
+  }
+}
 
 void ClassicAppMode::HandleIncomingUDPPacket(const std::vector<uint8_t>& data,
                                              const SockAddr& addr) {
@@ -510,26 +333,56 @@ void ClassicAppMode::HandleIncomingUDPPacket(const std::vector<uint8_t>& data,
 auto ClassicAppMode::HandleJSONPing(const std::string& data_str)
     -> std::string {
   // Note to self - this is called in a non-logic thread.
-  cJSON* data = cJSON_Parse(data_str.c_str());
-  if (data == nullptr) {
+
+  // Require valid json (we don't currently use the contents).
+  if (!JsonDoc::Parse(data_str)) {
     return "";
   }
-  cJSON_Delete(data);
 
   // Ok lets include some basic info that might be pertinent to someone
   // pinging us. Currently that includes our current/max connection count.
-  char buffer[256];
-  snprintf(buffer, sizeof(buffer), R"({"b":%d,"ps":%d,"psmx":%d})",
-           kEngineBuildNumber, public_party_size(), public_party_max_size());
-  return buffer;
+  JsonBuilder builder;
+  builder.root_object()
+      .Add("b", kEngineBuildNumber)
+      .Add("ps", public_party_size())
+      .Add("psmx", public_party_max_size());
+  return builder.Write();
 }
 
-void ClassicAppMode::SetGameRoster(cJSON* r) {
+void ClassicAppMode::SetGameRoster(const JsonRef& roster) {
   assert(g_base->InLogicThread());
-  if (game_roster_ != nullptr) {
-    cJSON_Delete(game_roster_);
+
+  // Decode the (untrusted) array of client entries into our native roster,
+  // copying out what we need. Anything missing or wrong-typed is skipped, so
+  // a malformed/malicious roster yields a sane (possibly partial) result
+  // rather than garbage. Mirrors the wire keys built in UpdateGameRoster().
+  std::vector<GameRosterEntry> new_roster;
+  for (JsonRef client : roster.elements()) {
+    if (!client.is_object()) {
+      continue;
+    }
+    GameRosterEntry entry;
+    entry.spec = client["spec"].string_or("");
+    entry.client_id = static_cast<int>(client["i"].int_or(0));
+    if (auto account_id = client["a"].as_string()) {
+      entry.account_id = std::string(*account_id);
+    }
+    if (auto depiction = client["d"].as_string()) {
+      entry.account_name_depiction = std::string(*depiction);
+    }
+    for (JsonRef player : client["p"].elements()) {
+      if (!player.is_object()) {
+        continue;
+      }
+      GameRosterEntry::Player p;
+      p.name = player["n"].string_or("");
+      p.name_full = player["nf"].string_or("");
+      p.id = static_cast<int>(player["i"].int_or(-1));
+      entry.players.push_back(std::move(p));
+    }
+    new_roster.push_back(std::move(entry));
   }
-  game_roster_ = r;
+  game_roster_ = std::move(new_roster);
   OnGameRosterChanged_();
 }
 
@@ -538,10 +391,20 @@ void ClassicAppMode::OnGameRosterChanged_() {
   g_base->ui->SetSquadSizeLabel(GetPartySize());
 }
 
+auto ClassicAppMode::PartyCountsHost() const -> bool {
+  return !g_classic->server_mode();
+}
+
 auto ClassicAppMode::GetPartySize() const -> int {
   assert(g_base->InLogicThread());
-  assert(game_roster_ != nullptr);
-  return cJSON_GetArraySize(game_roster_);
+
+  // A host alone is on the roster but isn't a party; count it as empty.
+  for (auto&& entry : game_roster_) {
+    if (entry.client_id != -1) {
+      return static_cast<int>(game_roster_.size());
+    }
+  }
+  return 0;
 }
 
 auto ClassicAppMode::GetHeadlessNextDisplayTimeStep() -> microsecs_t {
@@ -602,8 +465,6 @@ void ClassicAppMode::StepDisplayTime() {
     legacy_display_time_millisecs_inc = milliseconds_inc_max;
   }
 
-  UpdateKickVote_();
-
   HandleQuitOnIdle_();
 
   // Send the game roster to our clients if it's changed recently.
@@ -637,6 +498,10 @@ void ClassicAppMode::StepDisplayTime() {
   // Go ahead and prune dead ones.
   PruneSessions_();
 
+  // Scene viewers run on display time too.
+  scene_v1::SceneViewerContext::StepAllDisplayTime(
+      legacy_display_time_millisecs_inc);
+
   in_update_ = false;
 
   // Report excessively long updates.
@@ -657,16 +522,42 @@ void ClassicAppMode::StepDisplayTime() {
 }
 
 auto ClassicAppMode::GetGameRosterMessage_() -> std::vector<uint8_t> {
-  // This message is simply a flattened json string of our roster (including
-  // terminating char).
-  char* s = cJSON_PrintUnformatted(game_roster_);
-  auto s_len = strlen(s);
-  std::vector<uint8_t> msg(1 + s_len + 1);
+  // The message is a flattened json string of our roster (including the
+  // terminating null char, which the receiver relies on). Serialize our
+  // native roster back to the historical wire shape: an array of client
+  // dicts {spec, p:[{n,nf,i}], i, (a)}.
+  JsonBuilder builder;
+  JsonArrBuilder arr = builder.root_array();
+  for (auto&& entry : game_roster_) {
+    JsonObjBuilder client = arr.AddObject();
+    client.Add("spec", entry.spec);
+    JsonArrBuilder players = client.AddArray("p");
+    for (auto&& player : entry.players) {
+      JsonObjBuilder pj = players.AddObject();
+      pj.Add("n", player.name);
+      pj.Add("nf", player.name_full);
+      pj.Add("i", player.id);
+    }
+    client.Add("i", entry.client_id);
+    if (entry.account_id.has_value()) {
+      client.Add("a", *entry.account_id);
+    }
+    if (entry.account_name_depiction.has_value()) {
+      client.Add("d", *entry.account_name_depiction);
+    }
+  }
+  std::string s = builder.Write();
+
+  std::vector<uint8_t> msg(1 + s.size() + 1);
   msg[0] = BA_MESSAGE_PARTY_ROSTER;
-  memcpy(&(msg[1]), s, s_len + 1);
-  free(s);
+  memcpy(&(msg[1]), s.c_str(), s.size() + 1);  // +1 to include null terminator.
 
   return msg;
+}
+
+auto ClassicAppMode::InReplay() const -> bool {
+  return dynamic_cast<scene_v1::ClientSessionReplay*>(GetForegroundSession())
+         != nullptr;
 }
 
 base::ContextRef ClassicAppMode::GetForegroundContext() {
@@ -681,34 +572,29 @@ base::ContextRef ClassicAppMode::GetForegroundContext() {
 void ClassicAppMode::UpdateGameRoster() {
   assert(g_base->InLogicThread());
 
-  assert(game_roster_ != nullptr);
-  if (game_roster_ != nullptr) {
-    cJSON_Delete(game_roster_);
-  }
+  // Our party-roster is an array of client entries, each with player-specs.
+  game_roster_.clear();
 
-  // Our party-roster is just a json array of dicts containing player-specs.
-  game_roster_ = cJSON_CreateArray();
+  // The size we report counts ourself (unless we're a dedicated server;
+  // see PartyCountsHost()).
+  int total_party_size = PartyCountsHost() ? 1 : 0;
 
-  int total_party_size = 1;  // include ourself here..
-
-  // Add ourself first (that's currently how they know we're the party leader)
-  // ..but only if we have a connected client (otherwise our party is
-  // considered 'empty').
-
-  bool include_self = (connections()->GetConnectedClientCount() > 0);
+  // Add ourself first (that's currently how they know we're the party
+  // leader). We're always on the roster, even with nobody connected: code
+  // asking about who's in the game (host ui pages, etc.) must find us.
+  // UI showing the party treats a host-only roster as an empty party
+  // instead (see GetPartySize()). A dedicated server leaves itself off
+  // entirely: it's not a member anyone plays with or needs to see.
+  // (Clients identify the host by its -1 client_id, not by position.)
+  bool include_self = PartyCountsHost();
 
   if (auto* hs = dynamic_cast<scene_v1::HostSession*>(GetForegroundSession())) {
     // Add our host-y self.
     if (include_self) {
-      cJSON* client_dict = cJSON_CreateObject();
-      cJSON_AddItemToObject(
-          client_dict, "spec",
-          cJSON_CreateString(scene_v1::PlayerSpec::GetAccountPlayerSpec()
-                                 .GetSpecString()
-                                 .c_str()));
+      GameRosterEntry entry;
+      entry.spec = scene_v1::PlayerSpec::GetAccountPlayerSpec().GetSpecString();
 
       // Add our list of local players.
-      cJSON* player_array = cJSON_CreateArray();
       for (auto&& p : hs->players()) {
         auto* delegate = p->input_device_delegate();
         if (delegate == nullptr || !delegate->InputDeviceExists()) {
@@ -721,37 +607,25 @@ void ClassicAppMode::UpdateGameRoster() {
         // Add some basic info for each local player (only ones with real
         // names though; don't wanna send <selecting character>, etc).
         if (p->accepted() && p->name_is_real() && !delegate->IsRemoteClient()) {
-          cJSON* player_dict = cJSON_CreateObject();
-          cJSON_AddItemToObject(player_dict, "n",
-                                cJSON_CreateString(p->GetName().c_str()));
-          cJSON_AddItemToObject(player_dict, "nf",
-                                cJSON_CreateString(p->GetName(true).c_str()));
-          cJSON_AddItemToObject(player_dict, "i", cJSON_CreateNumber(p->id()));
-          cJSON_AddItemToArray(player_array, player_dict);
+          entry.players.push_back({p->GetName(), p->GetName(true), p->id()});
         }
       }
-      cJSON_AddItemToObject(client_dict, "p", player_array);
-      cJSON_AddItemToObject(
-          client_dict, "i",
-          cJSON_CreateNumber(-1));  // -1 client_id means we're the host.
-      cJSON_AddItemToArray(game_roster_, client_dict);
+      entry.client_id = -1;  // -1 client_id means we're the host.
+      // Our own account's name, when signed in (empty otherwise).
+      if (!root_ui_account_depiction_.empty()) {
+        entry.account_name_depiction = root_ui_account_depiction_;
+      }
+      game_roster_.push_back(std::move(entry));
     }
 
     // Add all connected clients.
-    bool doing_v2_auth =
-        require_client_authentication() && client_authentication_version() == 2;
     for (auto&& i : connections()->connections_to_clients()) {
-      if (i.second->can_communicate()) {
-        cJSON* client_dict = cJSON_CreateObject();
-        cJSON_AddItemToObject(
-            client_dict, "spec",
-            cJSON_CreateString(i.second->peer_spec().GetSpecString().c_str()));
+      if (i.second.exists() && i.second->can_communicate()) {
+        GameRosterEntry entry;
+        entry.spec = i.second->peer_spec().GetSpecString();
 
-        // Add their list of players.
-        cJSON* player_array = cJSON_CreateArray();
-
-        // Include all players that are remote and coming from this same
-        // client connection.
+        // Add their list of players: all players that are remote and coming
+        // from this same client connection.
         for (auto&& p : hs->players()) {
           auto* delegate = p->input_device_delegate();
           if (delegate == nullptr || !delegate->InputDeviceExists()) {
@@ -770,27 +644,22 @@ void ClassicAppMode::UpdateGameRoster() {
 
             // Add some basic info for each remote player.
             if (ctc != nullptr && ctc == i.second.get()) {
-              cJSON* player_dict = cJSON_CreateObject();
-              cJSON_AddItemToObject(player_dict, "n",
-                                    cJSON_CreateString(p->GetName().c_str()));
-              cJSON_AddItemToObject(
-                  player_dict, "nf",
-                  cJSON_CreateString(p->GetName(true).c_str()));
-              cJSON_AddItemToObject(player_dict, "i",
-                                    cJSON_CreateNumber(p->id()));
-              cJSON_AddItemToArray(player_array, player_dict);
+              entry.players.push_back(
+                  {p->GetName(), p->GetName(true), p->id()});
             }
           }
         }
-        cJSON_AddItemToObject(client_dict, "p", player_array);
-        cJSON_AddItemToObject(client_dict, "i",
-                              cJSON_CreateNumber(i.second->id()));
-        if (doing_v2_auth && !i.second->peer_public_account_id().empty()) {
-          cJSON_AddItemToObject(
-              client_dict, "a",
-              cJSON_CreateString(i.second->peer_public_account_id().c_str()));
+        entry.client_id = i.second->id();
+        // Only cloud-verified ids (v2-authed joiners) go on the roster.
+        if (i.second->v2_authed()
+            && !i.second->peer_public_account_id().empty()) {
+          entry.account_id = i.second->peer_public_account_id();
+          if (!i.second->peer_account_name_depiction().empty()) {
+            entry.account_name_depiction =
+                i.second->peer_account_name_depiction();
+          }
         }
-        cJSON_AddItemToArray(game_roster_, client_dict);
+        game_roster_.push_back(std::move(entry));
         total_party_size += 1;
       }
     }
@@ -805,211 +674,6 @@ void ClassicAppMode::UpdateGameRoster() {
 
   // Mark the roster as dirty so we know we need to send it to everyone soon.
   game_roster_dirty_ = true;
-}
-
-void ClassicAppMode::UpdateKickVote_() {
-  if (!kick_vote_in_progress_) {
-    return;
-  }
-  scene_v1::ConnectionToClient* kick_vote_starter = kick_vote_starter_.get();
-  scene_v1::ConnectionToClient* kick_vote_target = kick_vote_target_.get();
-
-  // If the target is no longer with us, silently end.
-  if (kick_vote_target == nullptr) {
-    kick_vote_in_progress_ = false;
-    return;
-  }
-  millisecs_t current_time{g_core->AppTimeMillisecs()};
-  int total_client_count = 0;
-  int yes_votes = 0;
-  int no_votes = 0;
-
-  // Tally current votes for connected clients; if anything has changed, print
-  // the update and possibly perform the kick.
-  for (scene_v1::ConnectionToClient* client :
-       connections()->GetConnectionsToClients()) {
-    ++total_client_count;
-    if (client->kick_voted()) {
-      if (client->kick_vote_choice()) {
-        ++yes_votes;
-      } else {
-        ++no_votes;
-      }
-    }
-  }
-  bool vote_failed = false;
-
-  // If we've fallen below the minimum necessary voters or time has run out,
-  // fail.
-  if (total_client_count < kKickVoteMinimumClients) {
-    vote_failed = true;
-  }
-  if (current_time > kick_vote_end_time_) {
-    vote_failed = true;
-  }
-
-  if (vote_failed) {
-    connections()->SendScreenMessageToClients(R"({"r":"kickVoteFailedText"})",
-                                              1, 1, 0);
-    kick_vote_in_progress_ = false;
-
-    // Disallow kicking for a while for everyone.. but ESPECIALLY so for the
-    // guy who launched the failed vote.
-    for (scene_v1::ConnectionToClient* client :
-         connections()->GetConnectionsToClients()) {
-      millisecs_t delay = kKickVoteFailRetryDelay;
-      if (client == kick_vote_starter) {
-        delay += kKickVoteFailRetryDelayInitiatorExtra;
-      }
-      client->set_next_kick_vote_allow_time(
-          std::max(client->next_kick_vote_allow_time(), current_time + delay));
-    }
-  } else {
-    int votes_required;
-    switch (total_client_count) {
-      case 1:
-      case 2:
-        votes_required = 2;  // Shouldn't actually be possible.
-        break;
-      case 3:
-        votes_required = g_core->HeadlessMode() ? 2 : 3;
-        break;
-      case 4:
-        votes_required = 3;
-        break;
-      case 5:
-        votes_required = g_core->HeadlessMode() ? 3 : 4;
-        break;
-      case 6:
-        votes_required = 4;
-        break;
-      case 7:
-        votes_required = g_core->HeadlessMode() ? 4 : 5;
-        break;
-      default:
-        votes_required = total_client_count - 3;
-        break;
-    }
-    int votes_needed = votes_required - yes_votes;
-    if (votes_needed <= 0) {
-      // ZOMG the vote passed; perform the kick.
-      connections()->SendScreenMessageToClients(
-          R"({"r":"kickOccurredText","s":[["${NAME}",)"
-              + Utils::GetJSONString(kick_vote_target->GetCombinedSpec()
-                                         .GetDisplayString()
-                                         .c_str())
-              + "]]}",
-          1, 1, 0);
-      kick_vote_in_progress_ = false;
-      connections()->DisconnectClient(kick_vote_target->id(), kKickBanSeconds);
-
-    } else if (votes_needed != last_kick_votes_needed_) {
-      last_kick_votes_needed_ = votes_needed;
-      connections()->SendScreenMessageToClients(
-          R"({"r":"votesNeededText","s":[["${NUMBER}",")"
-              + std::to_string(votes_needed) + "\"]]}",
-          1, 1, 0);
-    }
-  }
-}
-
-void ClassicAppMode::StartKickVote(scene_v1::ConnectionToClient* starter,
-                                   scene_v1::ConnectionToClient* target) {
-  // Restrict votes per client.
-  millisecs_t current_time = g_core->AppTimeMillisecs();
-
-  if (starter == target) {
-    // Don't let anyone kick themselves.
-    starter->SendScreenMessage(R"({"r":"kickVoteCantKickSelfText",)"
-                               R"("f":"kickVoteFailedText"})",
-                               1, 0, 0);
-  } else if (target->IsAdmin()) {
-    // Admins are immune to kicking
-    starter->SendScreenMessage(R"({"r":"kickVoteCantKickAdminText",)"
-                               R"("f":"kickVoteFailedText"})",
-                               1, 0, 0);
-  } else if (starter->IsAdmin()) {
-    // Admin doing the kicking succeeds instantly.
-    connections()->SendScreenMessageToClients(
-        R"({"r":"kickOccurredText","s":[["${NAME}",)"
-            + Utils::GetJSONString(
-                target->GetCombinedSpec().GetDisplayString().c_str())
-            + "]]}",
-        1, 1, 0);
-    connections()->DisconnectClient(target->id(), kKickBanSeconds);
-    starter->SendScreenMessage(R"({"r":"kickVoteCantKickAdminText",)"
-                               R"("f":"kickVoteFailedText"})",
-                               1, 0, 0);
-  } else if (!kick_voting_enabled_) {
-    // No kicking otherwise if its disabled.
-    starter->SendScreenMessage(R"({"r":"kickVotingDisabledText",)"
-                               R"("f":"kickVoteFailedText"})",
-                               1, 0, 0);
-  } else if (kick_vote_in_progress_) {
-    // Vote in progress error.
-    starter->SendScreenMessage(R"({"r":"voteInProgressText"})", 1, 0, 0);
-  } else if (connections()->GetConnectedClientCount()
-             < kKickVoteMinimumClients) {
-    // There's too few clients to effectively vote.
-    starter->SendScreenMessage(R"({"r":"kickVoteFailedNotEnoughVotersText",)"
-                               R"("f":"kickVoteFailedText"})",
-                               1, 0, 0);
-  } else if (current_time < starter->next_kick_vote_allow_time()) {
-    // Not yet allowed error.
-    starter->SendScreenMessage(
-        R"({"r":"voteDelayText","s":[["${NUMBER}",")"
-            + std::to_string(std::max(
-                millisecs_t{1},
-                (starter->next_kick_vote_allow_time() - current_time) / 1000))
-            + "\"]]}",
-        1, 0, 0);
-  } else {
-    std::vector<scene_v1::ConnectionToClient*> connected_clients =
-        connections()->GetConnectionsToClients();
-
-    // Ok, kick off a vote.. (send the question and instructions to everyone
-    // except the starter and the target).
-    for (auto&& client : connected_clients) {
-      if (client != starter && client != target) {
-        client->SendScreenMessage(
-            R"({"r":"kickQuestionText","s":[["${NAME}",)"
-                + Utils::GetJSONString(
-                    target->GetCombinedSpec().GetDisplayString().c_str())
-                + "]]}",
-            1, 1, 0);
-        client->SendScreenMessage(R"({"r":"kickWithChatText","s":)"
-                                  R"([["${YES}","'1'"],["${NO}","'0'"]]})",
-                                  1, 1, 0);
-      } else {
-        // For the kicker/kickee, simply print that a kick vote has been
-        // started.
-        client->SendScreenMessage(
-            R"({"r":"kickVoteStartedText","s":[["${NAME}",)"
-                + Utils::GetJSONString(
-                    target->GetCombinedSpec().GetDisplayString().c_str())
-                + "]]}",
-            1, 1, 0);
-      }
-    }
-    kick_vote_end_time_ = current_time + kKickVoteDuration;
-    kick_vote_in_progress_ = true;
-    last_kick_votes_needed_ = -1;  // make sure we print starting num
-
-    // Keep track of who started the vote.
-    kick_vote_starter_ = starter;
-    kick_vote_target_ = target;
-
-    // Reset votes for all connected clients.
-    for (scene_v1::ConnectionToClient* client :
-         connections()->GetConnectionsToClients()) {
-      if (client == starter) {
-        client->set_kick_voted(true);
-        client->set_kick_vote_choice(true);
-      } else {
-        client->set_kick_voted(false);
-      }
-    }
-  }
 }
 
 void ClassicAppMode::SetForegroundScene(scene_v1::Scene* sg) {
@@ -1139,6 +803,11 @@ void ClassicAppMode::LaunchHostSession(PyObject* session_type_obj,
     SetForegroundSession(old_foreground_session.get());
     throw Exception(std::string("HostSession failed: ") + e.what());
   }
+
+  // We're always on our own roster while hosting, so put ourself there
+  // now (and drop the old session's players) rather than waiting for a
+  // player or client to change things.
+  UpdateGameRoster();
 }
 
 void ClassicAppMode::LaunchReplaySession(const std::string& file_name) {
@@ -1260,27 +929,32 @@ void ClassicAppMode::LocalDisplayChatMessage(
       }
       b2[msg_len] = 0;
 
-      std::string final_message =
-          scene_v1::PlayerSpec(b1.data()).GetDisplayString() + ": " + b2.data();
+      std::string sender = scene_v1::PlayerSpec(b1.data()).GetDisplayString();
+      std::string final_message = sender + ": " + b2.data();
 
-      // Store it locally.
+      // Store it locally (with who sent it, so the party window can
+      // link messages to their senders).
       chat_messages_.push_back(final_message);
+      chat_message_senders_.push_back(sender);
       while (chat_messages_.size() > kMaxChatMessages) {
         chat_messages_.pop_front();
+        chat_message_senders_.pop_front();
       }
 
       // Show it on the screen if they don't have their chat window open
       // (and don't have chat muted).
       if (!g_base->ui->IsPartyWindowOpen()) {
         if (!chat_muted_) {
-          g_base->ScreenMessage(final_message, {0.7f, 1.0f, 0.7f});
+          // Peer-supplied text: always literal (never compiled as a
+          // legacy resource string).
+          g_base->ScreenMessage(final_message, {0.7f, 1.0f, 0.7f}, true);
         }
       } else {
         // Party window is open - notify it that there's a new message.
         g_scene_v1->python->HandleLocalChatMessage(final_message);
       }
       if (!chat_muted_) {
-        g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+        g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
       }
     }
   }
@@ -1334,7 +1008,7 @@ void ClassicAppMode::PruneSessions_() {
     }
   }
   if (have_dead_session) {
-    std::vector<Object::Ref<scene_v1::Session> > live_list;
+    std::vector<Object::Ref<scene_v1::Session>> live_list;
     for (auto&& i : sessions_) {
       if (i.exists()) {
         live_list.push_back(i);
@@ -1475,12 +1149,126 @@ void ClassicAppMode::DrawWorld(base::FrameDef* frame_def) {
   }
 }
 
+void ClassicAppMode::DrawOverlays(base::FrameDef* frame_def) {
+  // Host-not-responding indicator: shown when we're connected to a host
+  // but haven't heard from it for a bit, so a stalled game has a visible
+  // reason.
+  auto* host = connections_->GetConnectionToHostUDP();
+  millisecs_t silent_millisecs{};
+  bool show = host && host->can_communicate() && g_scene_v1->have_assets();
+  if (show) {
+    silent_millisecs = host->HostSilentMillisecs();
+    show = silent_millisecs >= kHostUnresponsiveIndicatorMillisecs;
+  }
+  if (!show) {
+    // Outage over (or never started); the next one gets a fresh caption.
+    host_silence_lstr_.reset();
+    return;
+  }
+  DrawHostUnresponsive_(frame_def, silent_millisecs);
+}
+
+void ClassicAppMode::DrawHostUnresponsive_(base::FrameDef* frame_def,
+                                           millisecs_t silent_millisecs) {
+  auto now = g_core->AppTimeMillisecs();
+
+  // New outage: build its caption. The time target is the moment we
+  // last heard from the host, so LangStr's native duration formatting
+  // ticks it up on its own.
+  if (!host_silence_lstr_) {
+    auto target = std::make_shared<base::LangStr>();
+    target->form = base::LangStr::Form::kTimeTarget;
+    target->target_millis = static_cast<int64_t>(std::llround(
+                                g_base->TimeSinceEpochCloudSeconds() * 1000.0))
+                            - silent_millisecs;
+    host_silence_lstr_ = base::BuiltinStrings::Net::NoServerContact(
+        std::shared_ptr<const base::LangStr>(target));
+    host_silence_text_next_eval_ = 0;
+    if (!host_silence_text_group_.exists()) {
+      host_silence_text_group_ = Object::New<base::TextGroup>();
+    }
+  }
+
+  // Re-evaluate only when the visible text would change.
+  if (now >= host_silence_text_next_eval_) {
+    std::optional<int64_t> until_change;
+    auto text = host_silence_lstr_->Evaluate(&until_change);
+    if (text != host_silence_text_group_->text()) {
+      host_silence_text_group_->SetText(text, base::TextMesh::HAlign::kCenter,
+                                        base::TextMesh::VAlign::kTop);
+    }
+    host_silence_text_next_eval_ =
+        now + (until_change.has_value() ? *until_change : 1000);
+  }
+
+  // Fade in quickly once we pass the threshold.
+  float fade = std::min(
+      1.0f,
+      static_cast<float>(silent_millisecs - kHostUnresponsiveIndicatorMillisecs)
+          / 250.0f);
+
+  float center_x = g_base->graphics->screen_virtual_width() * 0.5f;
+  float center_y = g_base->graphics->screen_virtual_height() * 0.5f;
+  float height = kHostUnresponsiveIndicatorHeight;
+
+  // The graphic, at its texture's own aspect ratio. (It is loaded when
+  // our asset set is handed over, so it should long since be ready; if
+  // somehow it isn't, skip it until it is.)
+  auto* tex = g_scene_v1->assets().connection_down.get();
+  if (tex->loaded() && tex->width() > 0 && tex->height() > 0) {
+    float aspect =
+        static_cast<float>(tex->width()) / static_cast<float>(tex->height());
+    base::SimpleComponent c(frame_def->overlay_pass());
+    c.SetTransparent(true);
+    c.SetTexture(tex);
+    // Premultiplied textures need us to premultiply our color too or it
+    // stays full-bright while fading (see premultiplied-alpha.md).
+    float cmul = tex->premultiplied() ? fade : 1.0f;
+    c.SetColor(cmul, cmul, cmul, fade);
+    {
+      auto xf = c.ScopedTransform();
+      c.Translate(center_x, center_y, kHostUnresponsiveIndicatorZDepth);
+      c.Scale(height * aspect, height, 1.0f);
+      c.DrawMeshAsset(
+          g_base->assets->BuiltinMesh(base::BuiltinMeshID::kMeshesImage1x1));
+    }
+    c.Submit();
+  }
+
+  // Caption under it: a dark offset copy for legibility over busy game
+  // visuals, then the text itself.
+  float text_y = center_y - height * 0.5f - 6.0f;
+  int elem_count = host_silence_text_group_->GetElementCount();
+  for (int pass = 0; pass < 2; ++pass) {
+    bool shadow = (pass == 0);
+    base::SimpleComponent c(frame_def->overlay_pass());
+    c.SetTransparent(true);
+    for (int e = 0; e < elem_count; e++) {
+      auto* etex = host_silence_text_group_->GetElementTexture(e);
+      float alpha = fade * (shadow ? 0.6f : 1.0f);
+      float cmul = etex->premultiplied() ? alpha : 1.0f;
+      float bright = shadow ? 0.0f : 1.0f;
+      c.SetTexture(etex);
+      c.SetColor(bright * cmul, bright * cmul, bright * cmul, alpha);
+      c.SetFlatness(1.0f);
+      {
+        auto xf = c.ScopedTransform();
+        c.Translate(center_x + (shadow ? 2.0f : 0.0f),
+                    text_y - (shadow ? 2.0f : 0.0f),
+                    kHostUnresponsiveIndicatorZDepth + 0.001f);
+        c.DrawMesh(host_silence_text_group_->GetElementMesh(e));
+      }
+    }
+    c.Submit();
+  }
+}
+
 auto ClassicAppMode::ShouldAnnouncePartyJoinsAndLeaves() -> bool {
   assert(g_base->InLogicThread());
 
   // At the moment we don't announce these for public internet parties.. (too
   // much noise).
-  return false;
+  return !public_party_enabled();
 }
 
 auto ClassicAppMode::IsPlayerBanned(const scene_v1::PlayerSpec& spec) -> bool {
@@ -1519,89 +1307,371 @@ void ClassicAppMode::HandleQuitOnIdle_() {
   }
 }
 
+// How often we re-try a music request that found no audio source, and how
+// long we keep at it before giving up.
+const millisecs_t kInternalMusicRetryIntervalMillisecs{250};
+const millisecs_t kInternalMusicRetryTimeoutMillisecs{30000};
+
 void ClassicAppMode::SetInternalMusic(base::SoundAsset* music, float volume,
-                                      bool loop) {
-  // Stop any playing music.
+                                      bool loop, uint32_t fade_out_millisecs) {
+  assert(g_base->InLogicThread());
+
+  // Any earlier request still waiting for a source is superseded.
+  CancelInternalMusicRetry_();
+
+  // Stop (or fade out) any playing music.
   if (internal_music_play_id_) {
-    g_base->audio->PushSourceStopSoundCall(*internal_music_play_id_);
+    if (fade_out_millisecs > 0) {
+      g_base->audio->PushSourceFadeOutCall(*internal_music_play_id_,
+                                           fade_out_millisecs);
+    } else {
+      g_base->audio->PushSourceStopSoundCall(*internal_music_play_id_);
+    }
     internal_music_play_id_.reset();
   }
   // Start any new music provided.
   if (music) {
     assert(!internal_music_play_id_);
-    base::AudioSource* s = g_base->audio->SourceBeginNew();
-    if (s) {
-      s->SetLooping(loop);
-      s->SetPositional(false);
-      s->SetGain(volume);
-      s->SetIsMusic(true);
-      internal_music_play_id_ = s->Play(music);
-      s->End();
+    if (!TryStartInternalMusic_(music, volume, loop)) {
+      // Headless builds and the null-device fallback own no sources at
+      // all; nothing to wait for there, so drop quietly.
+      if (g_base->audio->source_pool_empty()) {
+        return;
+      }
+      // Music is a one-shot request (nothing upstream re-issues it), so a
+      // dropped one means silence until the music type next changes. Keep
+      // the request and retry on a timer. This is expected only when the
+      // audio server is still opening its device at launch.
+      g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
+                           "No audio source available for internal music '"
+                               + music->file_name() + "' (audio server ready: "
+                               + (g_base->audio->server_ready() ? "yes" : "no")
+                               + "); will retry.");
+      pending_internal_music_ =
+          PendingInternalMusic_{Object::Ref<base::SoundAsset>(music), volume,
+                                loop, g_core->AppTimeMillisecs(), 1};
+      internal_music_retry_timer_id_ = g_base->logic->NewAppTimer(
+          kInternalMusicRetryIntervalMillisecs * 1000, true,
+          NewLambdaRunnable([this] { RetryInternalMusic_(); }).get());
     }
   }
 }
 
+auto ClassicAppMode::TryStartInternalMusic_(base::SoundAsset* music,
+                                            float volume, bool loop) -> bool {
+  assert(g_base->InLogicThread());
+  assert(!internal_music_play_id_);
+  base::AudioPlaySpec spec;
+  spec.sound = music;
+  spec.looping = loop;
+  spec.overrides.priority = base::AudioPriority::kEngineMusic;
+  base::AudioSource* s = g_base->audio->SourceBeginNew(spec);
+  if (!s) {
+    return false;
+  }
+  s->SetLooping(loop);
+  s->SetPositional(false);
+  s->SetGain(volume);
+  s->SetIsMusic(true);
+  internal_music_play_id_ = s->Play(music);
+  s->End();
+  return true;
+}
+
+void ClassicAppMode::RetryInternalMusic_() {
+  assert(g_base->InLogicThread());
+  assert(pending_internal_music_);
+  auto& pending = *pending_internal_music_;
+  pending.attempts++;
+  millisecs_t elapsed = g_core->AppTimeMillisecs() - pending.request_time;
+
+  if (TryStartInternalMusic_(pending.sound.get(), pending.volume,
+                             pending.loop)) {
+    // Stays at warning on purpose: every hit here is a launch where the
+    // music would have been silent without the retry. Use it to judge
+    // whether the underlying race is worth fixing at the source (having
+    // the logic thread wait on audio bring-up, etc.).
+    g_core->logging->Log(
+        LogName::kBaAudio, LogLevel::kWarning,
+        "Internal music '" + pending.sound->file_name() + "' started on retry "
+            + std::to_string(pending.attempts) + " (" + std::to_string(elapsed)
+            + "ms after the initial request found no audio source).");
+    CancelInternalMusicRetry_();
+    return;
+  }
+  // The request may have raced a bring-up that then fell back to the null
+  // device (no sources will ever exist); stop quietly instead of giving up
+  // loudly 30s later.
+  if (g_base->audio->source_pool_empty()) {
+    CancelInternalMusicRetry_();
+    return;
+  }
+  if (elapsed > kInternalMusicRetryTimeoutMillisecs) {
+    g_core->logging->Log(
+        LogName::kBaAudio, LogLevel::kError,
+        "Giving up on internal music '" + pending.sound->file_name()
+            + "' after " + std::to_string(pending.attempts)
+            + " attempts; no audio source became available (audio server"
+              " ready: "
+            + (g_base->audio->server_ready() ? "yes" : "no") + ").");
+    CancelInternalMusicRetry_();
+  }
+}
+
+void ClassicAppMode::CancelInternalMusicRetry_() {
+  assert(g_base->InLogicThread());
+  if (internal_music_retry_timer_id_) {
+    // Safe from within the timer's own callback; the list just marks it
+    // dead.
+    g_base->logic->DeleteAppTimer(*internal_music_retry_timer_id_);
+    internal_music_retry_timer_id_.reset();
+  }
+  pending_internal_music_.reset();
+}
+
 void ClassicAppMode::HandleGameQuery(const char* buffer, size_t size,
                                      sockaddr_storage* from) {
-  if (size == 5) {
-    // If we're already in a party, don't advertise since they wouldn't be
-    // able to join us anyway.
-    if (g_base->app_mode()->HasConnectionToHost()) {
-      return;
+  assert(size >= 1);
+  switch (static_cast<uint8_t>(buffer[0])) {
+    case BA_PACKET_HOST_QUERY: {
+      if (size != 5) {
+        // Log invalid packets only once to avoid weaponized log spam.
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "Got invalid game-query packet of len "
+                        + std::to_string(size) + "; expected 5.");
+        return;
+      }
+      // If we're already in a party, don't advertise since they wouldn't
+      // be able to join us anyway.
+      if (g_base->app_mode()->HasConnectionToHost()) {
+        return;
+      }
+
+      // Pull the query id from the packet.
+      uint32_t query_id;
+      memcpy(&query_id, buffer + 1, 4);
+
+      // Ship them a response packet containing the query id, our protocol
+      // version, our unique-app-instance-id, and our player_spec.
+      char msg[400];
+
+      std::string usid = g_base->LocalAppInstanceUUID();
+      std::string player_spec_string;
+
+      // If we're signed in, send our account spec. Otherwise just send a
+      // dummy made with our device name.
+      player_spec_string =
+          scene_v1::PlayerSpec::GetAccountPlayerSpec().GetSpecString();
+
+      // This should always be the case (len needs to be 1 byte)
+      BA_PRECONDITION_FATAL(player_spec_string.size() < 256);
+
+      BA_PRECONDITION_FATAL(!usid.empty());
+      if (usid.size() > 100) {
+        g_core->logging->Log(LogName::kBa, LogLevel::kError,
+                             "had to truncate session-id; shouldn't happen");
+        usid.resize(100);
+      }
+      if (usid.empty()) {
+        usid = "error";
+      }
+
+      msg[0] = BA_PACKET_HOST_QUERY_RESPONSE;
+      memcpy(msg + 1, &query_id, 4);
+      uint32_t protocol_version = host_protocol_version();
+      memcpy(msg + 5, &protocol_version, 4);
+      msg[9] = static_cast<char>(usid.size());
+      msg[10] = static_cast<char>(player_spec_string.size());
+
+      memcpy(msg + 11, usid.c_str(), usid.size());
+      memcpy(msg + 11 + usid.size(), player_spec_string.c_str(),
+             player_spec_string.size());
+      size_t msg_len = 11 + player_spec_string.size() + usid.size();
+      BA_PRECONDITION_FATAL(msg_len <= sizeof(msg));
+
+      std::vector<uint8_t> msg_buffer(msg_len);
+      memcpy(msg_buffer.data(), msg, msg_len);
+
+      g_base->network_writer->PushSendToCall(msg_buffer, SockAddr(*from));
+      break;
     }
 
-    // Pull the query id from the packet.
-    uint32_t query_id;
-    memcpy(&query_id, buffer + 1, 4);
+    case BA_PACKET_HOST_QUERY_V2: {
+      // Type byte + 4 byte query-id + at minimum '{}'.
+      if (size < 7) {
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "Got invalid v2 game-query packet of len "
+                        + std::to_string(size) + ".");
+        return;
+      }
+      // As above: don't advertise if we couldn't be joined.
+      if (g_base->app_mode()->HasConnectionToHost()) {
+        return;
+      }
+      uint32_t query_id;
+      memcpy(&query_id, buffer + 1, 4);
 
-    // Ship them a response packet containing the query id, our protocol
-    // version, our unique-app-instance-id, and our player_spec.
-    char msg[400];
+      auto doc = JsonDoc::Parse(std::string_view(buffer + 5, size - 5),
+                                {.max_bytes = kHostQueryV2MaxJsonBytes});
+      if (!doc || !doc->root().is_object()) {
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "Got unparsable v2 game-query packet.");
+        return;
+      }
+      JsonRef query = doc->root();
 
-    std::string usid = g_base->LocalAppInstanceUUID();
-    std::string player_spec_string;
+      // The asker describes themselves; this is where we can tailor
+      // responses per engine-build if formats ever need to shift
+      // (nothing varies yet). Require a valid format version though.
+      auto asker_build = query["b"].int_or(0);
+      auto asker_format_version = query["v"].int_or(0);
+      static_cast<void>(asker_build);
+      if (asker_format_version < 1) {
+        return;
+      }
 
-    // If we're signed in, send our account spec. Otherwise just send a
-    // dummy made with our device name.
-    player_spec_string =
-        scene_v1::PlayerSpec::GetAccountPlayerSpec().GetSpecString();
+      // Build our json response; open-ended so unknown fields are
+      // always ignorable by both sides. This is lightweight *discovery*
+      // info only; anything potentially large (the asset-package
+      // listing, etc.) lives in the paged requirements query below.
+      std::string response;
+      {
+        JsonBuilder builder;
+        JsonObjBuilder dict = builder.root_object();
+        dict.Add("v", 1);
+        dict.Add("b", kEngineBuildNumber);
+        dict.Add("p", host_protocol_version());
+        dict.Add("i", g_base->LocalAppInstanceUUID());
+        dict.Add("s",
+                 scene_v1::PlayerSpec::GetAccountPlayerSpec().GetSpecString());
+        std::string party_name = public_party_name();
+        if (!party_name.empty()) {
+          dict.Add("n", party_name);
+        }
+        dict.Add("sz", public_party_size());
+        dict.Add("szx", public_party_max_size());
+        dict.Add("a", require_client_authentication());
+        response = builder.Write();
+      }
+      if (response.size() > kHostQueryV2MaxJsonBytes) {
+        // Shouldn't be possible (all fields are small/bounded), but
+        // never ship a fragmenting datagram.
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "V2 host-query response exceeded datagram budget ("
+                        + std::to_string(response.size()) + " bytes).");
+        return;
+      }
 
-    // This should always be the case (len needs to be 1 byte)
-    BA_PRECONDITION_FATAL(player_spec_string.size() < 256);
+      std::vector<uint8_t> msg_buffer(5 + response.size());
+      msg_buffer[0] = BA_PACKET_HOST_QUERY_RESPONSE_V2;
+      memcpy(msg_buffer.data() + 1, &query_id, 4);
+      memcpy(msg_buffer.data() + 5, response.data(), response.size());
 
-    BA_PRECONDITION_FATAL(!usid.empty());
-    if (usid.size() > 100) {
-      g_core->logging->Log(LogName::kBa, LogLevel::kError,
-                           "had to truncate session-id; shouldn't happen");
-      usid.resize(100);
+      g_base->network_writer->PushSendToCall(msg_buffer, SockAddr(*from));
+      break;
     }
-    if (usid.empty()) {
-      usid = "error";
+
+    case BA_PACKET_HOST_REQUIREMENTS_QUERY: {
+      // Type byte + 4 byte query-id + at minimum '{}'.
+      if (size < 7) {
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "Got invalid requirements-query packet of len "
+                        + std::to_string(size) + ".");
+        return;
+      }
+      // As with discovery queries: don't answer if we couldn't be
+      // joined anyway.
+      if (g_base->app_mode()->HasConnectionToHost()) {
+        return;
+      }
+      uint32_t query_id;
+      memcpy(&query_id, buffer + 1, 4);
+
+      auto doc = JsonDoc::Parse(std::string_view(buffer + 5, size - 5),
+                                {.max_bytes = kHostQueryV2MaxJsonBytes});
+      if (!doc || !doc->root().is_object()) {
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                    "Got unparsable requirements-query packet.");
+        return;
+      }
+      JsonRef query = doc->root();
+
+      // As with the v2 discovery query: the asker describes themselves
+      // ('b' is the future tailoring hook); require a valid format
+      // version.
+      auto asker_build = query["b"].int_or(0);
+      static_cast<void>(asker_build);
+      if (query["v"].int_or(0) < 1) {
+        return;
+      }
+      auto page = query["p"].int_or(0);
+
+      // Snapshot our requirements: the hosting asset-package listing
+      // plus scalar requirements (currently just password-required).
+      // Scalars ride page 0 only; clients merge fragments (arrays
+      // concatenate, scalars are first-seen).
+      std::vector<std::string> packages = GetHostingAssetPackages();
+      bool password_required = !GetHostPassword().empty();
+
+      // Partition the package list into page ranges fitting the
+      // datagram budget (estimated json cost per entry: value + quotes
+      // + comma; the envelope margin covers the rest). The hosting set
+      // is stable for the whole app run, so pages are mutually
+      // consistent across queries with no continuation state.
+      std::vector<std::pair<size_t, size_t>> pages;
+      {
+        size_t begin{0};
+        size_t bytes{0};
+        for (size_t i = 0; i < packages.size(); ++i) {
+          size_t cost = packages[i].size() + 3;
+          if (i > begin && bytes + cost > kRequirementsPageBudgetBytes) {
+            pages.emplace_back(begin, i);
+            begin = i;
+            bytes = 0;
+          }
+          bytes += cost;
+        }
+        // Always at least one (possibly empty) page.
+        pages.emplace_back(begin, packages.size());
+      }
+      if (page < 0 || static_cast<size_t>(page) >= pages.size()) {
+        // Out-of-range page requests are simply dropped.
+        return;
+      }
+
+      std::string response;
+      {
+        JsonBuilder builder;
+        JsonObjBuilder dict = builder.root_object();
+        dict.Add("v", 1);
+        dict.Add("p", static_cast<int>(page));
+        dict.Add("n", static_cast<int>(pages.size()));
+        JsonObjBuilder reqs = dict.AddObject("r");
+        if (page == 0 && password_required) {
+          reqs.Add("pw", true);
+        }
+        JsonArrBuilder arr = reqs.AddArray("ap");
+        auto [range_begin, range_end] = pages[static_cast<size_t>(page)];
+        for (size_t i = range_begin; i < range_end; ++i) {
+          arr.Add(packages[i]);
+        }
+        response = builder.Write();
+      }
+
+      std::vector<uint8_t> msg_buffer(5 + response.size());
+      msg_buffer[0] = BA_PACKET_HOST_REQUIREMENTS_RESPONSE;
+      memcpy(msg_buffer.data() + 1, &query_id, 4);
+      memcpy(msg_buffer.data() + 5, response.data(), response.size());
+
+      g_base->network_writer->PushSendToCall(msg_buffer, SockAddr(*from));
+      break;
     }
 
-    msg[0] = BA_PACKET_HOST_QUERY_RESPONSE;
-    memcpy(msg + 1, &query_id, 4);
-    uint32_t protocol_version = host_protocol_version();
-    memcpy(msg + 5, &protocol_version, 4);
-    msg[9] = static_cast<char>(usid.size());
-    msg[10] = static_cast<char>(player_spec_string.size());
-
-    memcpy(msg + 11, usid.c_str(), usid.size());
-    memcpy(msg + 11 + usid.size(), player_spec_string.c_str(),
-           player_spec_string.size());
-    size_t msg_len = 11 + player_spec_string.size() + usid.size();
-    BA_PRECONDITION_FATAL(msg_len <= sizeof(msg));
-
-    std::vector<uint8_t> msg_buffer(msg_len);
-    memcpy(msg_buffer.data(), msg, msg_len);
-
-    g_base->network_writer->PushSendToCall(msg_buffer, SockAddr(*from));
-
-  } else {
-    // Log invalid packets only once to avoid weaponized log spam.
-    BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
-                "Got invalid game-query packet of len " + std::to_string(size)
-                    + "; expected 5.");
+    default:
+      BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kError,
+                  "Got unexpected game-query packet type "
+                      + std::to_string(static_cast<int>(buffer[0])) + ".");
+      break;
   }
 }
 
@@ -1796,14 +1866,15 @@ void ClassicAppMode::SetRootUIInboxState(int count, bool is_max,
   }
 }
 
-void ClassicAppMode::SetRootUIStoreStyle(const char* val) {
-  // Store the value.
-  root_ui_store_style_ = val;
-
-  // Apply it to any existing UI.
+void ClassicAppMode::SetRootUIStoreDecoration(const std::string& depiction) {
+  assert(g_base->InLogicThread());
+  if (depiction == root_ui_store_decoration_) {
+    return;
+  }
+  root_ui_store_decoration_ = depiction;
   if (uiv1_) {
     if (auto* root_widget = uiv1_->root_widget()) {
-      root_widget->SetStoreStyle(root_ui_store_style_);
+      root_widget->SetStoreDecoration(root_ui_store_decoration_);
     }
   }
 }
@@ -1912,6 +1983,37 @@ void ClassicAppMode::SetRootUIChests(
           root_ui_chest_0_ad_allow_time_, root_ui_chest_1_ad_allow_time_,
           root_ui_chest_2_ad_allow_time_, root_ui_chest_3_ad_allow_time_);
     }
+  }
+}
+
+void ClassicAppMode::SetRootUIChestDepictions(
+    const std::vector<std::string>& depictions) {
+  assert(g_base->InLogicThread());
+  if (depictions == root_ui_chest_depictions_) {
+    return;
+  }
+  root_ui_chest_depictions_ = depictions;
+  if (uiv1_) {
+    if (auto* root_widget = uiv1_->root_widget()) {
+      root_widget->SetChestDepictions(root_ui_chest_depictions_);
+    }
+  }
+}
+
+void ClassicAppMode::SetRootUIAccountDepiction(const std::string& json) {
+  assert(g_base->InLogicThread());
+  if (json == root_ui_account_depiction_) {
+    return;
+  }
+  root_ui_account_depiction_ = json;
+  if (uiv1_) {
+    if (auto* root_widget = uiv1_->root_widget()) {
+      root_widget->SetAccountDepiction(root_ui_account_depiction_);
+    }
+  }
+  // Our party roster shows it too, while we're hosting.
+  if (dynamic_cast<scene_v1::HostSession*>(GetForegroundSession())) {
+    UpdateGameRoster();
   }
 }
 

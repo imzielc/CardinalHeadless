@@ -6,20 +6,25 @@
 #include <string>
 
 #include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
 #include "ballistica/base/audio/audio.h"
 #include "ballistica/base/graphics/component/empty_component.h"
 #include "ballistica/base/graphics/component/simple_component.h"
+#include "ballistica/base/graphics/graphics.h"
+#include "ballistica/base/graphics/mesh/rect_outline_mesh.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/python/support/python_context_call.h"
 #include "ballistica/base/ui/ui.h"
 #include "ballistica/base/ui/widget_message.h"
 #include "ballistica/core/logging/logging_macros.h"
+#include "ballistica/core/platform/platform.h"
 #include "ballistica/shared/foundation/event_loop.h"
 #include "ballistica/shared/generic/utils.h"
 #include "ballistica/shared/math/random.h"
 #include "ballistica/shared/python/python.h"
 #include "ballistica/ui_v1/python/ui_v1_python.h"
 #include "ballistica/ui_v1/widget/button_widget.h"
+#include "ballistica/ui_v1/widget/debug_rect_widget.h"
 #include "ballistica/ui_v1/widget/root_widget.h"
 #include "ballistica/ui_v1/widget/stack_widget.h"
 
@@ -51,6 +56,32 @@ void ContainerWidget::SetOnActivateCall(PyObject* c) {
 
 void ContainerWidget::SetOnOutsideClickCall(PyObject* c) {
   on_outside_click_call_ = Object::New<base::PythonContextCall>(c);
+}
+
+// The fraction of a shared single-depth slice that draw-behind children
+// get to themselves.
+const float kDrawBehindSliceFraction{0.1f};
+
+// Where in its allotted depth slice a child draws: the widget's own
+// depth range within it, and its draw-behind sliver (or everything in
+// front of that) when siblings draw behind.
+static void ChildDepthSlice(const Widget& w, float z_offs,
+                            float layer_thickness, bool any_draw_behind,
+                            float* out_z_offs, float* out_thickness) {
+  if (any_draw_behind) {
+    if (w.draw_behind()) {
+      layer_thickness *= kDrawBehindSliceFraction;
+    } else {
+      z_offs += layer_thickness * kDrawBehindSliceFraction;
+      layer_thickness *= 1.0f - kDrawBehindSliceFraction;
+    }
+  }
+
+  // Widgets can opt to use a subset of their allotted depth slice.
+  float d_min = w.depth_range_min();
+  float d_max = w.depth_range_max();
+  *out_z_offs = z_offs + layer_thickness * d_min;
+  *out_thickness = layer_thickness * (d_max - d_min);
 }
 
 void ContainerWidget::DrawChildren(base::RenderPass* pass,
@@ -115,6 +146,18 @@ void ContainerWidget::DrawChildren(base::RenderPass* pass,
     }
   }
 
+  // Single-depth siblings all share one slice; any that draw behind get
+  // a sliver at its back to themselves (see Widget::set_draw_behind()).
+  bool any_draw_behind{};
+  if (single_depth_ && !single_depth_root_) {
+    for (auto&& w : widgets_) {
+      if (w->draw_behind()) {
+        any_draw_behind = true;
+        break;
+      }
+    }
+  }
+
   size_t w_count = widgets_.size();
   bool doing_culling_v = false;
   bool doing_culling_h = false;
@@ -145,6 +188,15 @@ void ContainerWidget::DrawChildren(base::RenderPass* pass,
   if (draw_transparent) {
     base::EmptyComponent c(pass);
     c.SetTransparent(true);
+
+    // Debug rects need to know where they land on screen (see
+    // DebugRectWidget); only tracked while any exist.
+    bool track_transforms{DebugRectWidget::tracking()};
+    Rect child_clip;
+    bool has_child_clip{track_transforms && GetChildClipRect(&child_clip)};
+    // (A stack's children are top-level windows.)
+    bool children_toplevel{track_transforms
+                           && dynamic_cast<StackWidget*>(this) != nullptr};
 
     for (size_t i = 0; i < w_count; i++) {
       if (single_depth_root_) {
@@ -199,22 +251,27 @@ void ContainerWidget::DrawChildren(base::RenderPass* pass,
           c.Translate(-bg_center_x_, -bg_center_y_, 0);
         }
 
-        // Widgets can opt to use a subset of their allotted depth slice.
-        float d_min = w.depth_range_min();
-        float d_max = w.depth_range_max();
         float this_z_offs;
         float this_layer_thickness;
-        if (d_min != 0.0f || d_max != 1.0f) {
-          this_z_offs = z_offs + layer_thickness * d_min;
-          this_layer_thickness = layer_thickness * (d_max - d_min);
-        } else {
-          this_z_offs = z_offs;
-          this_layer_thickness = layer_thickness;
-        }
+        ChildDepthSlice(w, z_offs, layer_thickness, any_draw_behind,
+                        &this_z_offs, &this_layer_thickness);
         c.Translate(x_offset + tx, y_offset + ty, this_z_offs);
         c.Scale(s, s, this_layer_thickness);
         c.Submit();
-        w.Draw(pass, draw_transparent);
+        if (track_transforms) {
+          // (The transforms above, flattened to 2d: our transition
+          // scale about our backing's center, then the child's spot
+          // and scale.)
+          float ts{transition_scale_};
+          DebugRectWidget::PushChildTransform(
+              bg_center_x_ * (1.0f - ts) + ts * (x_offset + tx),
+              bg_center_y_ * (1.0f - ts) + ts * (y_offset + ty), ts * s,
+              has_child_clip, child_clip, &w, children_toplevel);
+          w.Draw(pass, draw_transparent);
+          DebugRectWidget::PopChildTransform();
+        } else {
+          w.Draw(pass, draw_transparent);
+        }
       }
       c.Submit();
     }
@@ -277,18 +334,10 @@ void ContainerWidget::DrawChildren(base::RenderPass* pass,
           c.Translate(-bg_center_x_, -bg_center_y_, 0);
         }
 
-        // Widgets can opt to use a subset of their allotted depth slice.
-        float d_min = w.depth_range_min();
-        float d_max = w.depth_range_max();
         float this_z_offs;
         float this_layer_thickness;
-        if (d_min != 0.0f || d_max != 1.0f) {
-          this_z_offs = z_offs + layer_thickness * d_min;
-          this_layer_thickness = layer_thickness * (d_max - d_min);
-        } else {
-          this_z_offs = z_offs;
-          this_layer_thickness = layer_thickness;
-        }
+        ChildDepthSlice(w, z_offs, layer_thickness, any_draw_behind,
+                        &this_z_offs, &this_layer_thickness);
         c.Translate(x_offset + tx, y_offset + ty, this_z_offs);
         c.Scale(s, s, this_layer_thickness);
         c.Submit();
@@ -624,7 +673,7 @@ auto ContainerWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
 
               // First click just selects.
               if (click_count == 1) {
-                g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+                g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
               }
             } else {
               // Special case: If we've got a child text widget that's
@@ -676,8 +725,9 @@ auto ContainerWidget::HandleMessage(const base::WidgetMessage& m) -> bool {
           float cx = x;
           float cy = y;
           TransformPointToChild(&cx, &cy, ((**i)));
-          if ((**i).HandleMessage(
-                  base::WidgetMessage(m.type, nullptr, cx, cy, claimed))) {
+          base::WidgetMessage cm(m.type, nullptr, cx, cy, claimed);
+          cm.released_outside = m.released_outside;
+          if ((**i).HandleMessage(cm)) {
             claimed = true;
           }
           if (modal_children_) {
@@ -973,43 +1023,26 @@ void ContainerWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
   // Update bg vals if need be (we may need these even if bg is turned off
   // so always calc them).
   if (bg_dirty_) {
-    base::SysTextureID tex_id;
-    float l_border, r_border, b_border, t_border;
-    [[maybe_unused]] float center_x_amt;
-    [[maybe_unused]] float center_y_amt;
-    float width = r - l;
-    float height = t - b;
-    if (height > width * 0.6f) {
-      tex_id = base::SysTextureID::kWindowHSmallVMed;
-      bg_mesh_transparent_id_ = base::SysMeshID::kWindowHSmallVMedTransparent;
-      bg_mesh_opaque_id_ = base::SysMeshID::kWindowHSmallVMedOpaque;
-      l_border = width * 0.07f;
-      r_border = width * 0.19f;
-      b_border = height * 0.1f;
-      t_border = height * 0.07f;
-      // These need to be fudged until scaling in/out hits exact target
-      // point. Should look into why this math is off.
-      bg_center_fudge_x_ = -0.05f;
-      bg_center_fudge_y_ = 0.0f;
+    const UIAssetSet& uiassets = g_ui_v1->assets();
+    auto layout = CalcBackingLayout_();
+    if (layout.tall) {
+      bg_mesh_transparent_ = uiassets.window_hsmall_vmed_transparent;
+      bg_mesh_opaque_ = uiassets.window_hsmall_vmed_opaque;
     } else {
-      tex_id = base::SysTextureID::kWindowHSmallVSmall;
-      bg_mesh_transparent_id_ = base::SysMeshID::kWindowHSmallVSmallTransparent;
-      bg_mesh_opaque_id_ = base::SysMeshID::kWindowHSmallVSmallOpaque;
-      l_border = width * 0.12f;
-      r_border = width * 0.19f;
-      b_border = height * 0.45f;
-      t_border = height * 0.23f;
-      // These need to be fudged until scaling in/out hits exact target
-      // point. Should look into why this math is off.
-      bg_center_fudge_x_ = -0.03f;
-      bg_center_fudge_y_ = 0.1f;
+      bg_mesh_transparent_ = uiassets.window_hsmall_vsmall_transparent;
+      bg_mesh_opaque_ = uiassets.window_hsmall_vsmall_opaque;
     }
-    bg_width_ = r - l + l_border + r_border;
-    bg_height_ = t - b + b_border + t_border;
-    bg_center_x_ = l - l_border + bg_width_ * 0.5f;
-    bg_center_y_ = b - b_border + bg_height_ * 0.5f;
+    bg_center_fudge_x_ = layout.center_fudge_x;
+    bg_center_fudge_y_ = layout.center_fudge_y;
+    // (The unplaced quad; Draw() applies our background offset and
+    // scale itself, as the offset scales with transitions.)
+    bg_width_ = layout.quad_r - layout.quad_l;
+    bg_height_ = layout.quad_t - layout.quad_b;
+    bg_center_x_ = l + 0.5f * (layout.quad_l + layout.quad_r);
+    bg_center_y_ = b + 0.5f * (layout.quad_b + layout.quad_t);
     if (background_) {
-      tex_ = g_base->assets->SysTexture(tex_id);
+      tex_ = layout.tall ? uiassets.window_hsmall_vmed
+                         : uiassets.window_hsmall_vsmall;
     }
     bg_dirty_ = false;
   }
@@ -1070,15 +1103,13 @@ void ContainerWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
             amt = 1.0f;
           }
           c.SetColor(0.0f, 0.0f, 0.0f, 0.6 * amt);
-          c.SetTexture(
-              g_base->assets->SysTexture(base::SysTextureID::kCircleSoft));
+          c.SetTexture(g_ui_v1->assets().circle_soft.get());
           auto s{8.0f * std::max(bg_width_, bg_height_)};
           {
             auto xf = c.ScopedTransform();
             c.Translate(bg_center_x_, bg_center_y_);
             c.Scale(s, s);
-            c.DrawMeshAsset(
-                g_base->assets->SysMesh(base::SysMeshID::kImage1x1));
+            c.DrawMeshAsset(g_ui_v1->assets().image1x1.get());
           }
           c.Submit();
         }
@@ -1086,19 +1117,22 @@ void ContainerWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
 
       base::SimpleComponent c(pass);
       c.SetTransparent(draw_transparent);
-      float s = 1.0f;
-      if (transition_scale_ <= 0.9f && !transitioning_out_) {
-        float amt = transition_scale_ / 0.9f;
-        s = std::min((1.0f - amt) * 4.0f, 2.5f) + amt * 1.0f;
-      }
-      c.SetColor(red_ * s, green_ * s, blue_ * s, alpha_);
+      float s = GetBackingGlowMult();
+      // Premultiplied texture + straight faded color; premultiply rgb
+      // ourselves so a faded (alpha_ < 1) background composites 'over'
+      // correctly (see docs/design/premultiplied-alpha.md).
+      float cmul = (tex_.exists() && tex_->premultiplied()) ? alpha_ : 1.0f;
+      c.SetColor(red_ * s * cmul, green_ * s * cmul, blue_ * s * cmul, alpha_);
       c.SetTexture(tex_.get());
       {
         auto xf = c.ScopedTransform();
-        c.Translate(bg_center_x_, bg_center_y_, zoffs);
-        c.Scale(bg_width_ * transition_scale_, bg_height_ * transition_scale_);
-        c.DrawMeshAsset(g_base->assets->SysMesh(
-            draw_transparent ? bg_mesh_transparent_id_ : bg_mesh_opaque_id_));
+        c.Translate(bg_center_x_ + background_offset_x_ * transition_scale_,
+                    bg_center_y_ + background_offset_y_ * transition_scale_,
+                    zoffs);
+        c.Scale(bg_width_ * background_scale_x_ * transition_scale_,
+                bg_height_ * background_scale_y_ * transition_scale_);
+        c.DrawMeshAsset(
+            (draw_transparent ? bg_mesh_transparent_ : bg_mesh_opaque_).get());
       }
       c.Submit();
     }
@@ -1128,14 +1162,67 @@ void ContainerWidget::Draw(base::RenderPass* pass, bool draw_transparent) {
       base::SimpleComponent c(pass);
       c.SetTransparent(true);
       c.SetPremultiplied(true);
-      c.SetTexture(g_base->assets->SysTexture(base::SysTextureID::kGlow));
+      c.SetTexture(g_ui_v1->assets().glow.get());
       c.SetColor(0.25f * m, 0.25f * m, 0, 0.3f * m);
       {
         auto xf = c.ScopedTransform();
         c.Translate(glow_center_x_, glow_center_y_);
         c.Scale(glow_width_, glow_height_);
-        c.DrawMeshAsset(g_base->assets->SysMesh(base::SysMeshID::kImage4x1));
+        c.DrawMeshAsset(g_ui_v1->assets().image1x1.get());
       }
+      c.Submit();
+    }
+  }
+
+  // Debug overlay for calibrating CoversScreenOpaquely(): draw our
+  // hand-calibrated known-opaque backing rect; it must always sit
+  // comfortably inside the backing's visually-solid area. Green means
+  // we currently qualify as covering the screen; red means we don't.
+  if (draw_transparent) {
+    static const bool debug_opaque_rect = [] {
+      auto val = g_core->platform->GetEnv("BA_DEBUG_UI_OPAQUE_RECT");
+      return val.has_value() && *val == "1";
+    }();
+    if (debug_opaque_rect) {
+      float dl, db, dr, dt;
+      if (GetCalibratedOpaqueRegion_(&dl, &db, &dr, &dt)) {
+        bool covers = CoversScreenOpaquely();
+        base::SimpleComponent c(pass);
+        c.SetTransparent(true);
+        if (covers) {
+          c.SetColor(0.0f, 0.5f, 0.0f, 0.5f);
+        } else {
+          c.SetColor(0.5f, 0.0f, 0.0f, 0.5f);
+        }
+        {
+          auto xf = c.ScopedTransform();
+          // Track any in-progress transition offset so the rect stays
+          // glued to the backing while settling.
+          c.Translate(l + (dl + dr) * 0.5f, b + (db + dt) * 0.5f, 0.9f);
+          c.Scale((dr - dl) * transition_scale_, (dt - db) * transition_scale_,
+                  1.0f);
+          c.DrawMeshAsset(g_ui_v1->assets().image1x1.get());
+        }
+        c.Submit();
+      }
+    }
+
+    // Our bounds, for containers drawing a window backing (dev console
+    // UI tab's container-bounds toggle). For clean-layout ones that's
+    // exactly the backing's known-opaque area.
+    if (background_
+        && g_base->graphics->debug_bounds(base::DebugBoundsType::kContainers)) {
+      base::SimpleComponent c(pass);
+      c.SetTransparent(true);
+      c.SetTexture(
+          g_base->assets->SolidTexture(base::SolidTextureColor::kWhite));
+      c.SetColor(1.0f, 0.15f, 0.15f, 1.0f);
+      // Children draw scaled about our corner by our transition scale;
+      // follow them.
+      auto mesh = Object::New<base::RectOutlineMesh>(
+          l, b, 0.95f, width_ * transition_scale_, height_ * transition_scale_,
+          2.0f);
+      c.DrawMesh(mesh.get());
       c.Submit();
     }
   }
@@ -1246,30 +1333,51 @@ void ContainerWidget::Clear() {
   prev_selected_widget_ = nullptr;
 }
 
-void ContainerWidget::SetCancelButton(ButtonWidget* button) {
-  assert(button);
+// The label color our cancel buttons get when they have no color of their
+// own.
+static const Vector4f kCancelButtonTextColor{0.9f, 0.9f, 1.0f, 1.0f};
 
-  if (!button->is_color_set()) {
-    button->set_color(0.7f, 0.4f, 0.34f);
-    button->set_text_color(0.9f, 0.9f, 1.0f, 1.0f);
+void ContainerWidget::SetCancelButton(ButtonWidget* button) {
+  ButtonWidget* old{cancel_button_.get()};
+  if (old != nullptr && old != button
+      && old->role() == ButtonWidget::Role::kCancel) {
+    old->SetRole(ButtonWidget::Role::kNone, nullptr, nullptr);
   }
   cancel_button_ = button;
-
-  // Don't give it a back icon if it has a custom assigned one..
-  // FIXME: This should be dynamic.
-  if (button->icon() == nullptr) {
-    button->set_icon_type(ButtonWidget::IconType::kCancel);
+  if (button) {
+    button->SetRole(ButtonWidget::Role::kCancel, &cancel_button_color_,
+                    &kCancelButtonTextColor);
   }
 }
 
 void ContainerWidget::SetStartButton(ButtonWidget* button) {
-  assert(button);
-  if (!button->is_color_set()) {
-    button->set_color(0.2f, 0.8f, 0.55f);
+  ButtonWidget* old{start_button_.get()};
+  if (old != nullptr && old != button
+      && old->role() == ButtonWidget::Role::kStart) {
+    old->SetRole(ButtonWidget::Role::kNone, nullptr, nullptr);
   }
   start_button_ = button;
+  if (button) {
+    button->SetRole(ButtonWidget::Role::kStart, &start_button_color_, nullptr);
+  }
+}
 
-  button->set_icon_type(ButtonWidget::IconType::kStart);
+void ContainerWidget::SetStartButtonColor(const Vector3f& color) {
+  start_button_color_ = color;
+  if (start_button_.exists()
+      && start_button_->role() == ButtonWidget::Role::kStart) {
+    start_button_->SetRole(ButtonWidget::Role::kStart, &start_button_color_,
+                           nullptr);
+  }
+}
+
+void ContainerWidget::SetCancelButtonColor(const Vector3f& color) {
+  cancel_button_color_ = color;
+  if (cancel_button_.exists()
+      && cancel_button_->role() == ButtonWidget::Role::kCancel) {
+    cancel_button_->SetRole(ButtonWidget::Role::kCancel, &cancel_button_color_,
+                            &kCancelButtonTextColor);
+  }
 }
 
 static auto _IsTransitionOut(ContainerWidget::TransitionType type) {
@@ -1432,7 +1540,7 @@ void ContainerWidget::DeleteWidget(Widget* w) {
   if (is_overlay_window_stack_) {
     if (widgets_.empty()) {
       // Eww this logic should be in some sort of controller.
-      g_ui_v1->root_widget()->ReselectLastSelectedWidget();
+      g_ui_v1->root_widget()->OnOverlayStackEmptied();
       return;
     }
   }
@@ -1488,7 +1596,7 @@ auto ContainerWidget::GetTopmostToolbarInfluencingWidget() -> Widget* {
   return nullptr;
 }
 
-void ContainerWidget::ShowWidget(Widget* w) {
+void ContainerWidget::ShowWidget(Widget* w, bool animate) {
   if (!w) {
     return;
   }
@@ -1510,8 +1618,10 @@ void ContainerWidget::ShowWidget(Widget* w) {
   float ty = (w->ty() - buffer_bottom) * s;
   float width = (w->GetWidth() * w->scale() + buffer_left + buffer_right) * s;
   float height = (w->GetHeight() * w->scale() + buffer_bottom + buffer_top) * s;
-  HandleMessage(base::WidgetMessage(base::WidgetMessage::Type::kShow, nullptr,
-                                    tx, ty, width, height));
+  auto msg{base::WidgetMessage(base::WidgetMessage::Type::kShow, nullptr, tx,
+                               ty, width, height)};
+  msg.animate = animate;
+  HandleMessage(msg);
 }
 
 void ContainerWidget::SelectWidget(Widget* w, SelectionCause c) {
@@ -1765,7 +1875,7 @@ void ContainerWidget::SelectDownWidget() {
         // Avoid tap sounds and whatnot if we're just re-selecting ourself.
         if (w != selected_widget_) {
           w->GlobalSelect();
-          g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+          g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
         }
       }
     } else {
@@ -1833,7 +1943,7 @@ void ContainerWidget::SelectUpWidget() {
         // Avoid tap sounds and whatnot if we're just re-selecting ourself.
         if (w != selected_widget_) {
           w->GlobalSelect();
-          g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+          g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
         }
       }
     } else {
@@ -1889,7 +1999,7 @@ void ContainerWidget::SelectLeftWidget() {
         // Avoid tap sounds and whatnot if we're just re-selecting ourself.
         if (w != selected_widget_) {
           w->GlobalSelect();
-          g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+          g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
         }
       }
     } else {
@@ -1945,7 +2055,7 @@ void ContainerWidget::SelectRightWidget() {
         // Avoid tap sounds and whatnot if we're just re-selecting ourself.
         if (w != selected_widget_) {
           w->GlobalSelect();
-          g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+          g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
         }
       }
     } else {
@@ -2028,7 +2138,7 @@ void ContainerWidget::SelectNextWidget() {
     }
     if ((**i).IsSelectable() && (**i).IsSelectableViaKeys()) {
       SelectWidget(&(**i), SelectionCause::kNextSelected);
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+      g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
       return;
     }
     i++;
@@ -2043,19 +2153,12 @@ void ContainerWidget::PrintExitListInstructions(
     if ((t - old_last_prev_next_time > 250)
         && (t - last_list_exit_instructions_print_time_ > 5000)) {
       last_list_exit_instructions_print_time_ = t;
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kErrorBeep);
-      std::string s = g_base->assets->GetResourceString("arrowsToExitListText");
-      {
-        // Left arrow.
-        Utils::StringReplaceOne(
-            &s, "${LEFT}", g_base->assets->CharStr(SpecialChar::kLeftArrow));
-      }
-      {
-        // Right arrow.
-        Utils::StringReplaceOne(
-            &s, "${RIGHT}", g_base->assets->CharStr(SpecialChar::kRightArrow));
-      }
-      g_base->ScreenMessage(s);
+      g_base->audio->SafePlayBuiltinSound(base::BuiltinSoundID::kAudioError);
+      g_base->ScreenMessage(
+          base::BuiltinStrings::Ui::ArrowsToExitList(
+              g_base->assets->CharStr(base::SpecialChar::kLeftArrow),
+              g_base->assets->CharStr(base::SpecialChar::kRightArrow))
+              ->Evaluate());
     }
   }
 }
@@ -2116,7 +2219,7 @@ void ContainerWidget::SelectPrevWidget() {
 
     if ((**i).IsSelectable() && (**i).IsSelectableViaKeys()) {
       SelectWidget(&(**i), SelectionCause::kPrevSelected);
-      g_base->audio->SafePlaySysSound(base::SysSoundID::kTap);
+      g_base->audio->SafePlaySound(g_ui_v1->assets().tap.get());
       return;
     }
     i++;
@@ -2163,6 +2266,220 @@ void ContainerWidget::OnLanguageChange() {
 
 auto ContainerWidget::IsTransitioningOut() const -> bool {
   return transitioning_out_;
+}
+
+auto ContainerWidget::GetCalibratedOpaqueRegion_(float* l, float* b, float* r,
+                                                 float* t) const -> bool {
+  // Only our standard window backings are calibrated, and only when
+  // drawn fully opaque.
+  if (!background_ || alpha_ != 1.0f) {
+    return false;
+  }
+  if (width_ <= 0.0f || height_ <= 0.0f) {
+    return false;
+  }
+
+  auto layout = CalcBackingLayout_();
+  float unit_l, unit_b, unit_r, unit_t;
+  BackingOpaqueUnitRect_(layout.tall, &unit_l, &unit_b, &unit_r, &unit_t);
+  float ql, qb, qr, qt;
+  GetPlacedBackingQuad_(layout, &ql, &qb, &qr, &qt);
+  float qw = qr - ql;
+  float qh = qt - qb;
+  float qcx = 0.5f * (ql + qr);
+  float qcy = 0.5f * (qb + qt);
+  *l = qcx + unit_l * qw;
+  *r = qcx + unit_r * qw;
+  *b = qcy + unit_b * qh;
+  *t = qcy + unit_t * qh;
+  return true;
+}
+
+void ContainerWidget::BackingOpaqueUnitRect_(bool tall, float* l, float* b,
+                                             float* r, float* t) {
+  // Known to lie within each backing's opaque pixels. Measured by
+  // rasterizing each backing's opaque+transparent meshes with the
+  // master texture's alpha channel: first the largest fully-opaque
+  // (alpha=255) axis rect, whose top and bottom were then pulled in by
+  // ~0.01 for safety (residual transition offsets, resampling and
+  // texture-compression fringe); then, within that height, the sides
+  // were measured out again (their limit is the art's rounded corners,
+  // which a shorter rect clears sooner) and pulled in by 0.003.
+  // Measured: vmed x [-0.4115, 0.332] within y [-0.36, 0.40]; vsmall x
+  // [-0.370, 0.312] within y [-0.205, 0.325]. Eyeball-check with the
+  // dev console's container-bounds debug drawing (clean-layout
+  // containers' bounds are exactly these rects) or the
+  // BA_DEBUG_UI_OPAQUE_RECT env var, which draws them over every
+  // backing.
+  if (tall) {
+    // window_hsmall_vmed.
+    *l = -0.4085f;
+    *r = 0.329f;
+    *b = -0.36f;
+    *t = 0.40f;
+  } else {
+    // window_hsmall_vsmall.
+    *l = -0.367f;
+    *r = 0.309f;
+    *b = -0.205f;
+    *t = 0.325f;
+  }
+}
+
+auto ContainerWidget::GetBackingOpaqueRect(Rect* rect) const -> bool {
+  assert(rect);
+  return GetCalibratedOpaqueRegion_(&rect->l, &rect->b, &rect->r, &rect->t);
+}
+
+auto ContainerWidget::CalcBackingLayout_() const -> BackingLayout {
+  BackingLayout layout;
+  float width = width_;
+  float height = height_;
+
+  // Which art: as asked, or picked by our shape. For clean layouts
+  // that's our (opaque) shape; the cutoff falls between where legacy
+  // layouts' opaque rects land just either side of their own switch
+  // (height > 0.6x width): about 0.574 tall on the taller art and 0.603
+  // on the squatter one. Content boxes can be shaped unlike either,
+  // so callers wanting a particular art should say so.
+  switch (backing_art_) {
+    case BackingArt::kTall:
+      layout.tall = true;
+      break;
+    case BackingArt::kSquat:
+      layout.tall = false;
+      break;
+    case BackingArt::kAuto:
+      layout.tall = height > width
+                                 * (clean_layout_ ? kCleanLayoutTallAspect
+                                                  : kLegacyTallAspect);
+      break;
+  }
+
+  if (clean_layout_) {
+    // Our bounds are the art's known-opaque rect; the full quad hangs
+    // out around them.
+    float ul, ub, ur, ut;
+    BackingOpaqueUnitRect_(layout.tall, &ul, &ub, &ur, &ut);
+    float qw = width / (ur - ul);
+    float qh = height / (ut - ub);
+    // Our left edge sits at unit_l across the quad from its center.
+    float qcx = -ul * qw;
+    float qcy = -ub * qh;
+    layout.quad_l = qcx - 0.5f * qw;
+    layout.quad_r = qcx + 0.5f * qw;
+    layout.quad_b = qcy - 0.5f * qh;
+    layout.quad_t = qcy + 0.5f * qh;
+    return layout;
+  }
+  if (layout.tall) {
+    layout.quad_l = -width * 0.07f;
+    layout.quad_r = width + width * 0.19f;
+    layout.quad_b = -height * 0.1f;
+    layout.quad_t = height + height * 0.07f;
+    layout.center_fudge_x = -0.05f;
+    layout.center_fudge_y = 0.0f;
+  } else {
+    layout.quad_l = -width * 0.12f;
+    layout.quad_r = width + width * 0.19f;
+    layout.quad_b = -height * 0.45f;
+    layout.quad_t = height + height * 0.23f;
+    layout.center_fudge_x = -0.03f;
+    layout.center_fudge_y = 0.1f;
+  }
+  return layout;
+}
+
+void ContainerWidget::GetPlacedBackingQuad_(const BackingLayout& layout,
+                                            float* l, float* b, float* r,
+                                            float* t) const {
+  // Scaled about its own center (see set_background_scale()), then
+  // shifted (see set_background_offset()).
+  float cx = 0.5f * (layout.quad_l + layout.quad_r) + background_offset_x_;
+  float cy = 0.5f * (layout.quad_b + layout.quad_t) + background_offset_y_;
+  float hw = 0.5f * (layout.quad_r - layout.quad_l) * background_scale_x_;
+  float hh = 0.5f * (layout.quad_t - layout.quad_b) * background_scale_y_;
+  *l = cx - hw;
+  *r = cx + hw;
+  *b = cy - hh;
+  *t = cy + hh;
+}
+
+auto ContainerWidget::GetBackingDrawInfo(BackingDrawInfo* info) const -> bool {
+  assert(info);
+  if (!background_ || width_ <= 0.0f || height_ <= 0.0f) {
+    return false;
+  }
+  const UIAssetSet& uiassets = g_ui_v1->assets();
+  auto layout = CalcBackingLayout_();
+  info->texture = layout.tall ? uiassets.window_hsmall_vmed.get()
+                              : uiassets.window_hsmall_vsmall.get();
+
+  // Draw() places the backing relative to the same offset it hands
+  // DrawChildren(), so in child space it sits at a fixed spot. Its
+  // background offset scales with transitions just like children do,
+  // so it belongs here unscaled.
+  GetPlacedBackingQuad_(layout, &info->rect.l, &info->rect.b, &info->rect.r,
+                        &info->rect.t);
+
+  // Match the color Draw() uses for the backing.
+  float s = GetBackingGlowMult();
+  float cmul = info->texture->premultiplied() ? alpha_ : 1.0f;
+  info->red = red_ * s * cmul;
+  info->green = green_ * s * cmul;
+  info->blue = blue_ * s * cmul;
+  info->alpha = alpha_;
+  return true;
+}
+
+auto ContainerWidget::CoversScreenOpaquely() const -> bool {
+  assert(g_base->InLogicThread());
+
+  if (!visible_in_container()) {
+    return false;
+  }
+
+  // Require transitions fully settled; a moving/scaling window exposes
+  // what's behind it. Note that completed transitions legitimately
+  // leave tiny (sub-0.05-unit) residual offsets - the final springy
+  // dynamics update runs after the done-zeroing and then freezes - so
+  // we can't demand exact zeroes here; we allow a small epsilon and
+  // fold the residuals into the coverage transform below exactly.
+  constexpr float kSettleEpsilon{0.5f};
+  if (transitioning_ || transitioning_out_ || transition_scale_ != 1.0f
+      || std::abs(transition_offset_x_smoothed_) >= kSettleEpsilon
+      || std::abs(transition_offset_y_smoothed_) >= kSettleEpsilon
+      || std::abs(transition_scale_offset_x_) >= kSettleEpsilon
+      || std::abs(transition_scale_offset_y_) >= kSettleEpsilon) {
+    return false;
+  }
+
+  float l, b, r, t;
+  if (!GetCalibratedOpaqueRegion_(&l, &b, &r, &t)) {
+    return false;
+  }
+
+  // Fold in any (tiny; see above) residual transition offsets so our
+  // math matches where the backing actually draws.
+  float residual_x = transition_offset_x_smoothed_ + transition_scale_offset_x_;
+  float residual_y = transition_offset_y_smoothed_ + transition_scale_offset_y_;
+  l += residual_x;
+  r += residual_x;
+  b += residual_y;
+  t += residual_y;
+
+  // Transform our opaque region to screen space (widget transforms are
+  // scale+translate only, so two corners suffice) and require it to
+  // span the full virtual outer rect - the entire visible screen
+  // expressed in virtual coords, which exceeds 0..virtual-res when the
+  // virtual bounds are inset (and is what full-screen-cover geometry
+  // must span; see its comment in graphics.h). Using the real rect
+  // rather than reported_virtual_outer_rect() - this is rendering
+  // machinery, not UI layout.
+  WidgetPointToScreen(&l, &b);
+  WidgetPointToScreen(&r, &t);
+  const Rect& outer = g_base->graphics->virtual_outer_rect();
+  return (l <= outer.l && r >= outer.r && b <= outer.b && t >= outer.t);
 }
 
 }  // namespace ballistica::ui_v1

@@ -60,73 +60,113 @@ ENV_REQS_SAFE = .cache/checkenv $(PCOMMANDBATCHBIN) .dir-locals.el .rgignore	\
 # which would leave us stuck in a broken state.
 ENV_REQS_POST_UPDATE_ONLY = $(ENV_COMPILE_COMMANDS_DB)
 
-# Target that should be built before building almost any other target. This
-# installs tool config files, sets up the Python virtual environment, etc.
-env: $(ENV_REQS_SAFE) $(ENV_REQS_POST_UPDATE_ONLY)
+# The full dev environment. Most targets list this as their env dep.
+# Includes env-pre-update plus any post-update tooling that needs
+# project state to be current (compile-commands-db, etc.).
+env: $(ENV_REQS_SAFE) $(ENV_REQS_POST_UPDATE_ONLY) pconfig/localconfig.json
 
-# Set of prereqs safe to run if the project state is dirty.
-env-pre-update: $(ENV_REQS_SAFE)
+# Bootstrap env: things safe to run before `update` runs. Sets up
+# tools/pcommand, the venv, tool-config files, etc. `update` itself
+# depends on this. Anything else that only needs the safe-bootstrap
+# form (rare) can depend on it too.
+env-pre-update: $(ENV_REQS_SAFE) pconfig/localconfig.json
 
 env-clean:
 	rm -rf $(ENV_REQS_SAFE) $(ENV_REQS_POST_UPDATE_ONLY)
 
+# Bootstrap pconfig/localconfig.json on first run so env is always
+# satisfied. In a worktree we try to mirror the main checkout's file
+# (following any existing symlink to its ultimate target); otherwise
+# we create an empty JSON dict, which is behaviorally equivalent to
+# no file for any code path that reads values via getlocalconfig()
+# (returns {} for missing keys). This is a normal file target so
+# make skips it entirely after the first run, leaving zero per-
+# invocation overhead for the common env dependency.
+pconfig/localconfig.json:
+	@GITDIR=$$(git rev-parse --git-dir 2>/dev/null); \
+	 CMNDIR=$$(git rev-parse --git-common-dir 2>/dev/null); \
+	 if [ -n "$$GITDIR" ] && [ "$$GITDIR" != "$$CMNDIR" ]; then \
+	   MAINROOT=$$(cd "$$(dirname "$$CMNDIR")" && pwd); \
+	   SRC="$$MAINROOT/pconfig/localconfig.json"; \
+	   if [ -e "$$SRC" ]; then \
+	     TARGET=$$(readlink "$$SRC" 2>/dev/null || echo "$$SRC"); \
+	     ln -s "$$TARGET" $@; \
+	     echo "Auto-linked $@ -> $$TARGET (from main checkout)."; \
+	     exit 0; \
+	   fi; \
+	 fi; \
+	 echo '{}' > $@; \
+	 echo "Created empty $@ (no main-checkout source found)."
+
 # Build all assets for all platforms.
-assets: env meta
+assets: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS)
 
 # Build assets required for cmake builds (linux, mac).
-assets-cmake: env meta
+assets-cmake: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) cmake
 
-# Build only script assets for cmake builds (linux, mac).
-assets-cmake-scripts: env meta
-	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
- cd src/assets \&\& $(MAKE) -j$(CPUS) scripts-cmake
-
 # Build assets required for server builds.
-assets-server: env meta
+assets-server: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) server
 
 # Build assets required for WINDOWS_PLATFORM windows builds.
-assets-windows: env meta
+assets-windows: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) win-$(WINDOWS_PLATFORM)
 
 # Build assets required for Win32 windows builds.
-assets-windows-Win32: env meta
+assets-windows-Win32: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) win-Win32
 
 # Build assets required for x64 windows builds.
-assets-windows-x64: env meta
+assets-windows-x64: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) win-x64
 
+# Build assets required for WINDOWS_PLATFORM windows server builds.
+assets-windows-server: env codegen
+	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
+ cd src/assets \&\& $(MAKE) -j$(CPUS) win-server-$(WINDOWS_PLATFORM)
+
+# Build assets required for Win32 windows server builds.
+assets-windows-server-Win32: env codegen
+	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
+ cd src/assets \&\& $(MAKE) -j$(CPUS) win-server-Win32
+
+# Build assets required for x64 windows server builds.
+assets-windows-server-x64: env codegen
+	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
+ cd src/assets \&\& $(MAKE) -j$(CPUS) win-server-x64
+
 # Build assets required for mac xcode builds
-assets-mac: env meta
+assets-mac: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) mac
 
 # Build assets required for ios.
-assets-ios: env meta
+assets-ios: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) ios
 
 # Build assets required for android.
-assets-android: env meta
+assets-android: env codegen
 	@$(PCOMMAND) lazybuild assets_src $(LAZYBUILDDIR)/$@ \
  cd src/assets \&\& $(MAKE) -j$(CPUS) android
 
 # Clean all assets.
 assets-clean:
 	@rm -f $(LAZYBUILDDIR)/assets*
+	@rm -rf .cache/asset_bundle
+	@rm -rf .cache/assets
 	cd src/assets && $(MAKE) clean
 
 # Build resources.
-resources: env meta
+resources: env codegen
 	@$(PCOMMAND) lazybuild resources_src $(LAZYBUILDDIR)/$@ \
  cd src/resources \&\& $(MAKE) -j$(CPUS)
 
@@ -137,16 +177,52 @@ resources-clean:
 
 # Build our generated sources.
 #
-# Meta builds can affect sources used by asset builds, resource builds, and
+# Codegen builds can affect sources used by asset builds, resource builds, and
 # compiles, so it should be listed as a dependency of any of those.
-meta: env
-	@$(PCOMMAND) lazybuild meta_src $(LAZYBUILDDIR)/$@ \
- cd src/meta \&\& $(MAKE) -j$(CPUS)
+codegen: env
+	@$(PCOMMAND) lazybuild codegen_src $(LAZYBUILDDIR)/$@ \
+ cd src/codegen \&\& $(MAKE) -j$(CPUS)
 
 # Clean our generated sources.
-meta-clean:
-	rm -f $(LAZYBUILDDIR)/meta
-	cd src/meta && $(MAKE) clean
+codegen-clean:
+	rm -f $(LAZYBUILDDIR)/codegen
+	cd src/codegen && $(MAKE) clean
+
+# Inspect / update asset-package pins. Convenience aliases for the
+# pcommand subcommands; richer invocations (specific
+# VERSION/TARGET combos, track switching, etc.) should go through
+# ``tools/pcommand assetpins update <TARGET> <VERSION>`` directly
+# (since make targets can't take CLI-style args). `assetpins` is
+# the only build-flow entry that talks to the cloud and the only
+# one that mutates checked-in source as part of normal use — see
+# docs/global_design/build_system.md (efrohome).
+assetpins:
+	@$(PCOMMAND) assetpins
+
+# Move every pin to the newest version on its current track.
+# Dev pins re-resolve; prod/test pins move to the newest of
+# their type if upstream has published one. Convenience for
+# `tools/pcommand assetpins update all latest`. For finer
+# control (single package, single file, track switching, exact
+# version), invoke the underlying pcommand directly.
+assetpins-latest:
+	@$(PCOMMAND) assetpins update all latest
+
+# Show full assetpins usage (the pcommand's docstring).
+assetpins-help:
+	@$(PCOMMAND) help assetpins
+
+# (No dedicated assetpins-check make target — non-prod pins are
+# flagged prominently in ``make assetpins`` output, and the
+# check fires automatically as part of ``blessing check``,
+# pubsync push, and other gates that already enforce
+# "shippable build" invariants. Callers that want the bare
+# check can run ``tools/pcommand assetpins assert-prod-only``
+# directly.)
+
+# Clean asset-bundle outputs (manifests + CAS blobs).
+assets-resolve-clean:
+	rm -rf .cache/asset_bundle .cache/assetdata
 
 # Remove ALL files and directories that aren't managed by git (except for a
 # few things such as localconfig.json).
@@ -166,7 +242,7 @@ clean-list: env
 # IMPORTANT - building this target can kick off full builds/cleans and so it
 # should not be built in parallel with other targets. See py_check_prepass
 # target for more info.
-dummymodules: env meta
+dummymodules: env codegen
 	@$(PCOMMAND) lazybuild dummymodules_src $(LAZYBUILDDIR)/$@ \
  rm -rf build/dummymodules \&\& $(PCOMMAND) gen_dummy_modules
 
@@ -174,13 +250,75 @@ dummymodules-clean: env
 	rm -f $(LAZYBUILDDIR)/dummymodules
 	rm -rf build/dummymodules
 
+# Build/update the vanilla-API completion JSON consumed by sibling
+# projects' code editors (e.g. bamaster's workspace editor).
+#
+# Inputs: src/assets/ba_data/python plus the generator. Depends on
+# dummymodules so the runtime imports resolve C-extension stubs.
+vanilla_completions: env dummymodules
+	@$(PCOMMAND) lazybuild vanilla_completions_src $(LAZYBUILDDIR)/$@ \
+ $(PCOMMAND) gen_vanilla_completions
+
+vanilla_completions-clean: env
+	rm -f $(LAZYBUILDDIR)/vanilla_completions
+	rm -f build/vanilla_completions.json
+
+# Assemble a standalone mypy/pylint check-environment. Output lands
+# at build/check_environment/ + build/check_environment.tar.gz.
+# Inputs: runtime python tree + dummymodules + efro/efrotools + the
+# generator + toolconfig source templates. See
+# tools/batools/checkenvironment.py for what gets bundled.
+check_environment: env dummymodules
+	@$(PCOMMAND) lazybuild check_environment_src $(LAZYBUILDDIR)/$@ \
+ $(PCOMMAND) gen_check_environment
+
+check_environment-clean: env
+	rm -f $(LAZYBUILDDIR)/check_environment
+	rm -rf build/check_environment
+	rm -f build/check_environment.tar.gz
+
 # Build the project's Python virtual environment. This should happen
 # automatically as a dependency of the env target.
 venv: .venv/.efro_venv_complete
 
-# Update pip requirements to latest versions.
+# Update pip requirements to latest versions, then regenerate the
+# lockfile from them. The make rule for ``pconfig/requirements_lock.txt``
+# (further down) handles the actual regeneration based on
+# requirements.txt's mtime — calling ``make`` again here pulls
+# that rule in once requirements_upgrade has finished writing.
+# Two distinct ways the lockfile moves, and they mean different things:
+#
+# - Editing pconfig/requirements.txt (adding or bumping a direct dep)
+#   makes the requirements_lock.txt rule fire on the next make of
+#   anything -- it is a file target, reached via
+#   env -> tools/pcommand -> .venv/.efro_venv_complete. That re-resolve
+#   is *minimal*: the edit is honored in full, along with whatever it
+#   transitively requires, and every other pin stays put. So adding one
+#   package can't quietly reformat the repo by dragging a new black in
+#   with it.
+#
+# - `make upgrade` (via this target) passes --upgrade, which discards
+#   existing pins and re-resolves the whole graph to the newest versions
+#   the constraints permit -- transitive deps included. Direct deps are
+#   exact-pinned in requirements.txt so they move only via
+#   requirements_upgrade below; --upgrade is the only thing that keeps
+#   *transitives* from rotting. They rot invisibly: they have no entry
+#   in requirements.txt, and only one of our repos has Dependabot
+#   watching (which is how four CVEs sat frozen until 2026-07-29).
+#
+# Same split as bundle install/update, cargo build/update, and
+# pip-compile with and without --upgrade. Keep them distinct: collapsing
+# them means either transitives freeze forever, or every trivial
+# requirements.txt edit becomes an unplanned full upgrade.
 venv-upgrade: env
-	$(PCOMMAND) requirements_upgrade config/requirements.txt
+	$(PCOMMAND) requirements_upgrade pconfig/requirements.txt
+# --always-make because the lock rule is a *file* target: when
+# requirements_upgrade finds no direct dep to bump (the common case)
+# requirements.txt is untouched, make would call the lock up to date,
+# and the sweep would silently do nothing -- which is the exact
+# failure this target exists to prevent.
+	@$(MAKE) --always-make pconfig/requirements_lock.txt \
+      UV_COMPILE_UPGRADE=--upgrade
 
 venv-clean:
 	rm -rf .venv
@@ -207,9 +345,12 @@ pcommandbatch_speed_test: env
 
 # Tell make which of these targets don't represent files.
 .PHONY: help env env-pre-update env-clean assets assets-cmake			\
-        assets-cmake-scripts assets-windows assets-windows-Win32							\
-        assets-windows-x64 assets-mac assets-ios assets-android assets-clean	\
-        resources resources-clean meta meta-clean clean clean-list						\
+        assets-windows assets-windows-Win32													\
+        assets-windows-x64 assets-windows-server assets-windows-server-Win32			\
+        assets-windows-server-x64 assets-mac assets-ios assets-android assets-clean	\
+        assets-resolve-clean																					\
+        assetpins assetpins-latest																				\
+        resources resources-clean codegen codegen-clean clean clean-list						\
         dummymodules venv venv-clean docs docs-clean pcommandbatch_speed_test
 
 
@@ -269,6 +410,25 @@ WINPREVSP = x64
 
 # Associated name for our PrefabPlatform enum.
 WINPREPLT = windows_x86_64
+
+# Visual C++ runtime dlls that a Release build leaves next to its exe,
+# per Visual Studio platform (the BACopyVCRuntime target in
+# ballisticakit-windows/Directory.Build.props copies them from the
+# compiling toolset; keep these lists matching it). Release prefab
+# builds and packages ship these beside the exe so nothing needs to be
+# installed. Debug builds get none (the debug runtime is not
+# redistributable) and vcruntime140_1.dll does not exist for 32 bit.
+WIN_CRT_DLLS_Win32 = msvcp140.dll vcruntime140.dll
+WIN_CRT_DLLS_x64 = msvcp140.dll vcruntime140.dll vcruntime140_1.dll
+WIN_CRT_DLLS_ARM64 = msvcp140.dll vcruntime140.dll vcruntime140_1.dll
+
+# The above for the prefab platform, as paths in the release prefab
+# build dirs.
+WIN_PREFAB_GUI_CRT = $(addprefix \
+ build/prefab/full/windows_x86_64_gui/release/,$(WIN_CRT_DLLS_$(WINPREVSP)))
+WIN_PREFAB_SERVER_CRT = $(addprefix \
+ build/prefab/full/windows_x86_64_server/release/dist/,\
+$(WIN_CRT_DLLS_$(WINPREVSP)))
 
 # Mac gui debug:
 
@@ -550,9 +710,16 @@ prefab-windows-x86-64-gui-release: prefab-windows-x86-64-gui-release-build
 
 prefab-windows-x86-64-gui-release-build: env \
    assets-windows-$(WINPREVSP) \
-   build/prefab/full/windows_x86_64_gui/release/BallisticaKit.exe
+   build/prefab/full/windows_x86_64_gui/release/BallisticaKit.exe \
+   $(WIN_PREFAB_GUI_CRT)
 	@$(STAGE_BUILD) -win-$(WINPREVSP) -release \
       build/prefab/full/windows_x86_64_gui/release
+
+# The Visual C++ runtime dlls matching the exe above: each rule re-runs
+# the same remote MSBuild as the exe rule (an incremental no-op when the
+# exe is already built), which leaves them beside the built exe.
+$(WIN_PREFAB_GUI_CRT): .efrocachemap
+	@$(PCOMMANDBATCH) efrocache_get $@
 
 build/prefab/full/windows_x86_64_gui/release/BallisticaKit.exe: .efrocachemap
 	@$(PCOMMANDBATCH) efrocache_get $@
@@ -574,7 +741,7 @@ prefab-windows-x86-64-server-debug: prefab-windows-x86-64-server-debug-build
 	$(RUN_PREFAB_WINDOWS_X86_64_SERVER_DEBUG)
 
 prefab-windows-x86-64-server-debug-build: env \
-   assets-windows-$(WINPREVSP) \
+   assets-windows-server-$(WINPREVSP) \
    build/prefab/full/windows_x86_64_server/debug/dist/BallisticaKitHeadless.exe
 	@$(STAGE_BUILD) -winserver-$(WINPREVSP) -debug \
       build/prefab/full/windows_x86_64_server/debug
@@ -599,10 +766,16 @@ prefab-windows-x86-64-server-release: prefab-windows-x86-64-server-release-build
 	$(RUN_PREFAB_WINDOWS_X86_64_SERVER_RELEASE)
 
 prefab-windows-x86-64-server-release-build: env \
-   assets-windows-$(WINPREVSP) \
- build/prefab/full/windows_x86_64_server/release/dist/BallisticaKitHeadless.exe
+   assets-windows-server-$(WINPREVSP) \
+ build/prefab/full/windows_x86_64_server/release/dist/BallisticaKitHeadless.exe \
+   $(WIN_PREFAB_SERVER_CRT)
 	@$(STAGE_BUILD) -winserver-$(WINPREVSP) -release \
       build/prefab/full/windows_x86_64_server/release
+
+# The Visual C++ runtime dlls matching the exe below (see the gui
+# release equivalents above).
+$(WIN_PREFAB_SERVER_CRT): .efrocachemap
+	@$(PCOMMANDBATCH) efrocache_get $@
 
 build/prefab/full/windows_x86_64_server/release/dist/BallisticaKitHeadless.exe: .efrocachemap
 	@$(PCOMMANDBATCH) efrocache_get $@
@@ -612,6 +785,15 @@ build/prefab/lib/windows/Release_%/BallisticaKitHeadlessPlus.lib: .efrocachemap
 
 build/prefab/lib/windows/Release_%/BallisticaKitHeadlessPlus.pdb: .efrocachemap
 	@$(PCOMMANDBATCH) efrocache_get $@
+
+# Fetch debug symbols (.pdb files) for any Windows prefab binaries
+# currently present under build/prefab/full. Symbols are looked up by
+# exe hash from the master server's recent push-public artifact
+# archives, so this works for recent builds only. With a .pdb sitting
+# next to its exe, native stack traces in fatal-error output come out
+# fully symbolicated.
+prefab-windows-symbols: env
+	@$(PCOMMAND) prefab_symbols_fetch
 
 # Tell make which of these targets don't represent files.
 .PHONY: prefab-gui-debug prefab-gui-release prefab-gui-debug-build						\
@@ -645,7 +827,8 @@ build/prefab/lib/windows/Release_%/BallisticaKitHeadlessPlus.pdb: .efrocachemap
         prefab-windows-x86-64-server-debug	                                  \
         prefab-windows-x86-64-server-debug-build                              \
         prefab-windows-x86-64-server-release                                  \
-        prefab-windows-x86-64-server-release-build
+        prefab-windows-x86-64-server-release-build                            \
+        prefab-windows-symbols _prefab-windows-pdbs
 
 
 ################################################################################
@@ -753,6 +936,26 @@ update-check: env-pre-update
 
 ################################################################################
 #                                                                              #
+#                                  Upgrading                                   #
+#                                                                              #
+################################################################################
+
+# Bump any pinned version numbers to latest. (The flatpak build env is
+# derived from the main lockfile and the uv pin, so it follows them.)
+upgrade: env
+	@$(MAKE) venv-upgrade
+	@$(MAKE) flatpak-uv-upgrade
+	@$(MAKE) flatpak-build-env
+	@$(MAKE) python-site-packages
+	@$(MAKE) assetpins-latest
+	@$(PCOMMANDBATCH) echo GRN Upgrade-Project: SUCCESS!
+
+# Tell make which of these targets don't represent files.
+.PHONY: upgrade
+
+
+################################################################################
+#                                                                              #
 #                                  Formatting                                  #
 #                                                                              #
 ################################################################################
@@ -819,11 +1022,11 @@ check-ex-full: py_check_prepass
 	@$(PCOMMANDBATCH) echo SGRN BLD ALL CHECKS PASSED!
 
 # Run Cpplint checks on all C/C++ code.
-cpplint: env meta
+cpplint: env codegen
 	@$(PCOMMAND) cpplint
 
 # Run Cpplint checks without caching (all files are checked).
-cpplint-full: env meta
+cpplint-full: env codegen
 	@$(PCOMMAND) cpplint -full
 
 # Run Pylint checks on all Python Code.
@@ -866,17 +1069,9 @@ dmypy-stop: py_check_prepass
 pyright: py_check_prepass
 	@$(PCOMMAND) pyright
 
-# Run PyCharm checks on all Python code.
-pycharm: py_check_prepass
-	@$(PCOMMAND) pycharm
-
-# Run PyCharm checks without caching (all files are checked).
-pycharm-full: py_check_prepass
-	@$(PCOMMAND) pycharm -full
-
 # Build prerequisites needed for python checks.
 #
-# IMPORTANT - this target may kick off new meta/asset/binary builds/cleans as
+# IMPORTANT - this target may kick off new codegen/asset/binary builds/cleans as
 # part of doing its thing. For this reason, be sure this target gets built
 # alone in a make process and not mixed in with others as it would likely
 # stomp on them or their dependencies.
@@ -891,7 +1086,7 @@ py_check_prepass: dummymodules
 # Tell make which of these targets don't represent files.
 .PHONY: check check-full check-ex check-ex-full cpplint cpplint-full pylint		\
         pylint-ex pylint-full pylint-ex-full mypy mypy-full dmypy dmypy-stop	\
-        pycharm pycharm-full py_check_prepass
+        py_check_prepass
 
 
 ################################################################################
@@ -926,6 +1121,54 @@ test-ex-verbose: py_check_prepass
 	@$(PCOMMAND) pytest -o log_cli=true -o log_cli_level=debug \
       -s -vv $(TEST_TARGET)
 
+# Path to the pytest-split test-duration database used by the
+# test-ex-splitN shards. Regenerate with test-ex-split-durations.
+TEST_EX_DURATIONS_PATH = pconfig/test_ex_durations
+
+# Shared pytest-split args for the test-ex-splitN shards. We use
+# least_duration (deal the slowest tests out across shards first)
+# rather than the default duration_based_chunks, which cuts the
+# collection order into contiguous slices and so piles neighboring
+# slow tests (e.g. app-run tests in test_base) into one shard.
+TEST_EX_SPLIT_ARGS = --splits 4 --splitting-algorithm least_duration \
+  --durations-path $(TEST_EX_DURATIONS_PATH)
+
+# Run a slice of the extended tests (pytest-split shard 1..4 of 4).
+# Lets multiple shards run concurrently across CI executors.
+test-ex-split1: py_check_prepass
+	@$(PCOMMANDBATCH) echo BLU Running extended tests \(slice 1/4\)...
+	@$(PCOMMAND) tests_warm_start
+	@$(PCOMMAND) pytest -v $(TEST_EX_SPLIT_ARGS) --group 1 $(TEST_TARGET)
+
+test-ex-split2: py_check_prepass
+	@$(PCOMMANDBATCH) echo BLU Running extended tests \(slice 2/4\)...
+	@$(PCOMMAND) tests_warm_start
+	@$(PCOMMAND) pytest -v $(TEST_EX_SPLIT_ARGS) --group 2 $(TEST_TARGET)
+
+test-ex-split3: py_check_prepass
+	@$(PCOMMANDBATCH) echo BLU Running extended tests \(slice 3/4\)...
+	@$(PCOMMAND) tests_warm_start
+	@$(PCOMMAND) pytest -v $(TEST_EX_SPLIT_ARGS) --group 3 $(TEST_TARGET)
+
+test-ex-split4: py_check_prepass
+	@$(PCOMMANDBATCH) echo BLU Running extended tests \(slice 4/4\)...
+	@$(PCOMMAND) tests_warm_start
+	@$(PCOMMAND) pytest -v $(TEST_EX_SPLIT_ARGS) --group 4 $(TEST_TARGET)
+
+# Run the full extended test suite and record per-test durations
+# at $(TEST_EX_DURATIONS_PATH) so future test-ex-splitN shards
+# can balance by historical runtime instead of test count. Starts
+# from scratch (--clean-durations) so deleted tests drop out, then
+# stamps the recording date; update-check fails once that stamp is
+# a few months old (see batools.testdurations). Run unsandboxed;
+# sandbox-failed tests record bogus (too-fast) times.
+test-ex-split-durations: py_check_prepass
+	@$(PCOMMANDBATCH) echo BLU Running extended tests \(recording durations\)...
+	@$(PCOMMAND) tests_warm_start
+	@$(PCOMMAND) pytest -v --store-durations --clean-durations \
+      --durations-path $(TEST_EX_DURATIONS_PATH) $(TEST_TARGET)
+	@$(PCOMMAND) stamp_test_durations
+
 # Run tests with any caching disabled.
 test-full: test
 
@@ -953,8 +1196,21 @@ test-threadpool:
       tests/test_efro/test_threadpool.py
 
 # Tell make which of these targets don't represent files.
-.PHONY: test test-ex test-ex-verbose test-full test-ex-full \
+.PHONY: test test-ex test-ex-verbose \
+        test-ex-split1 test-ex-split2 test-ex-split3 test-ex-split4 \
+        test-ex-split-durations test-full test-ex-full \
         test-message test-dataclassio test-rpc
+
+# Run live-server tests for the public REST API (accounts, workspaces).
+# Requires a running server; reads ballistica_api_key from pconfig/localconfig.json.
+# Target fleet comes from BA_FLEET (default 'prod'); BALLISTICA_URL is an
+# optional explicit-URL override.
+test-restapi: env
+	@$(PCOMMAND) require_ballistica_api_key
+	@$(PCOMMAND) pytest -v tests/test_restapi
+
+# Tell make which of these targets don't represent files.
+.PHONY: test-restapi
 
 
 ################################################################################
@@ -1016,9 +1272,29 @@ WINDOWS_PLATFORM ?= x64
 # Can be Debug or Release
 WINDOWS_CONFIGURATION ?= Debug
 
-# Stage assets and other files so a built binary will run.
-windows-staging: assets-windows resources meta
+# Windows staging variant follows the project: the Headless project is
+# a server build (server-subset assets + null-texture bundle); every
+# other project (Generic, TestBuild, Oculus) is a gui build. This keeps
+# gui and server builds depending on disjoint asset sets, so a server
+# package never drags in (or races against) the gui asset build.
+ifeq ($(WINDOWS_PROJECT),Headless)
+  WIN_STAGE_VARIANT = server
+else
+  WIN_STAGE_VARIANT = gui
+endif
+
+# Stage assets and other files so a built binary will run. This is an
+# alias resolving to the gui or server staging per WIN_STAGE_VARIANT;
+# the many windows-cloud-* / windows-cloudwork-* targets depend on it
+# and automatically get the right variant.
+windows-staging: windows-staging-$(WIN_STAGE_VARIANT)
+
+windows-staging-gui: assets-windows resources codegen
 	@$(STAGE_BUILD) -win-$(WINPLT) -$(WINCFGLC) build/windows/$(WINCFG)_$(WINPLT)
+
+windows-staging-server: assets-windows-server resources codegen
+	@$(STAGE_BUILD) -winserver-$(WINPLT) -$(WINCFGLC) \
+      build/windows/$(WINCFG)_$(WINPLT)
 
 # Build and run a debug windows build (from WSL).
 windows-debug: windows-debug-build
@@ -1035,7 +1311,7 @@ windows-debug-build: env \
    build/prefab/lib/windows/Debug_$(WINPREVSP)/BallisticaKitGenericPlus.lib \
    build/prefab/lib/windows/Debug_$(WINPREVSP)/BallisticaKitGenericPlus.pdb
 	@$(WSLW) $(PCOMMAND) ensure_prefab_platform $(WINPREPLT)
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	WINDOWS_CONFIGURATION=Debug WINDOWS_PLATFORM=$(WINPREVSP) \
  $(MAKE) windows-staging
 	WINDOWS_PROJECT=Generic WINDOWS_CONFIGURATION=Debug \
@@ -1046,7 +1322,7 @@ windows-debug-rebuild: env \
    build/prefab/lib/windows/Debug_$(WINPREVSP)/BallisticaKitGenericPlus.lib \
    build/prefab/lib/windows/Debug_$(WINPREVSP)/BallisticaKitGenericPlus.pdb
 	@$(WSLW) $(PCOMMAND) ensure_prefab_platform $(WINPREPLT)
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	WINDOWS_CONFIGURATION=Debug WINDOWS_PLATFORM=$(WINPREVSP) \
  $(MAKE) windows-staging
 	WINDOWS_PROJECT=Generic WINDOWS_CONFIGURATION=Debug \
@@ -1057,7 +1333,7 @@ windows-release-build: env \
    build/prefab/lib/windows/Release_$(WINPREVSP)/BallisticaKitGenericPlus.lib \
    build/prefab/lib/windows/Release_$(WINPREVSP)/BallisticaKitGenericPlus.pdb
 	@$(WSLW) $(PCOMMAND) ensure_prefab_platform $(WINPREPLT)
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	WINDOWS_CONFIGURATION=Release WINDOWS_PLATFORM=$(WINPREVSP) \
  $(MAKE) windows-staging
 	WINDOWS_PROJECT=Generic WINDOWS_CONFIGURATION=Release \
@@ -1068,7 +1344,7 @@ windows-release-rebuild: env \
    build/prefab/lib/windows/Release_$(WINPREVSP)/BallisticaKitGenericPlus.lib \
    build/prefab/lib/windows/Release_$(WINPREVSP)/BallisticaKitGenericPlus.pdb
 	@$(WSLW) $(PCOMMAND) ensure_prefab_platform $(WINPREPLT)
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	WINDOWS_CONFIGURATION=Release WINDOWS_PLATFORM=$(WINPREVSP) \
  $(MAKE) windows-staging
 	WINDOWS_PROJECT=Generic WINDOWS_CONFIGURATION=Release \
@@ -1086,6 +1362,31 @@ windows-clean-list: env
 	git clean -dnx ballisticakit-windows
 	echo would also remove build/windows $(LAZYBUILDDIR)
 
+# Build all Apple ANGLE GL-ES -> Metal xcframeworks (macOS/iOS/tvOS + a macOS
+# debug-validation variant) via ANGLE's native gn build, into
+# build/angle-apple/artifacts/. Cheap 'test' variant for CI / exercising the
+# pipeline; reuses an existing checkout. Self-contained (depot_tools fetches a
+# hermetic clang/gn/ninja); needs Xcode + git. Follow with 'make
+# angle-apple-gather' to install into the source tree.
+angle-apple-test-build: env
+	@$(PCOMMAND) angle_apple_test_build
+
+# Build the shipping-tier Apple ANGLE xcframeworks from scratch (optimized +
+# stripped + bundled dSYMs) plus the macOS debug-validation dylibs. Always a
+# full clean build (wipes build/angle-apple/ + re-syncs ANGLE); set
+# BA_ANGLE_APPLE_KEEP_CHECKOUT=1 to reuse the existing checkout for fast local
+# iteration. Follow with 'make angle-apple-gather'.
+angle-apple-build: env
+	@$(PCOMMAND) angle_apple_build
+
+# Install assembled Apple ANGLE xcframeworks from build/angle-apple/artifacts/
+# into src/external/angle-apple (+ -debug).
+angle-apple-gather: env
+	@$(PCOMMAND) angle_apple_gather
+	@$(PCOMMAND) echo GRN BLD ANGLE Apple xcframeworks installed successfully.
+
+.PHONY: angle-apple-test-build angle-apple-build angle-apple-gather
+
 
 ################################################################################
 #                                                                              #
@@ -1099,57 +1400,61 @@ windows-clean-list: env
 CMAKE_BUILD_TYPE ?= Debug
 CMAKE_EXTRA_ARGS ?=
 
+# Optional suffix appended to the cmake build dir. Used by ex-flavor targets
+# (cmake-build-ex, etc.) to keep parallel build trees isolated from vanilla
+# ones. Leave empty for the default build.
+CMAKE_BUILD_SUFFIX ?=
+CMAKE_BUILD_DIR = build/cmake/$(CM_BT_LC)$(CMAKE_BUILD_SUFFIX)
+
 # Build and run the cmake build.
 cmake: cmake-build
-	cd build/cmake/$(CM_BT_LC)/staged && ./ballisticakit
+	cd $(CMAKE_BUILD_DIR)/staged && ./ballisticakit
 
 # Build and run the cmake build under the gdb debugger.
 # Sets up the ballistica environment to do things like abort() out to the
 # debugger on errors instead of trying to cleanly exit.
 cmake-gdb: cmake-build
-	cd build/cmake/$(CM_BT_LC)/staged && \
+	cd $(CMAKE_BUILD_DIR)/staged && \
       BA_DEBUGGER_ATTACHED=1 gdb ./ballisticakit
 
 # Build and run the cmake build under the lldb debugger.
 # Sets up the ballistica environment to do things like abort() out to the
 # debugger on errors instead of trying to cleanly exit.
 cmake-lldb: cmake-build
-	cd build/cmake/$(CM_BT_LC)/staged && \
+	cd $(CMAKE_BUILD_DIR)/staged && \
       BA_DEBUGGER_ATTACHED=1 lldb ./ballisticakit
 
 # Build but don't run it.
 cmake-build: assets-cmake resources cmake-binary
-	@$(STAGE_BUILD) -cmake -$(CM_BT_LC) -builddir build/cmake/$(CM_BT_LC) \
-      build/cmake/$(CM_BT_LC)/staged
-	@$(PCOMMANDBATCH) echo BLD Build complete: BLU build/cmake/$(CM_BT_LC)/staged
+	@$(STAGE_BUILD) -cmake -$(CM_BT_LC) -builddir $(CMAKE_BUILD_DIR) \
+      $(CMAKE_BUILD_DIR)/staged
+	@$(PCOMMANDBATCH) echo BLD Build complete: BLU $(CMAKE_BUILD_DIR)/staged
 
-cmake-binary: meta
-	@$(PCOMMAND) cmake_prep_dir build/cmake/$(CM_BT_LC)
-	@cd build/cmake/$(CM_BT_LC) && test -f Makefile \
-      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS)\
-      $(shell pwd)/ballisticakit-cmake
+cmake-binary: codegen
+	@$(PCOMMAND) cmake_prep_dir $(CMAKE_BUILD_DIR)
+	@cd $(CMAKE_BUILD_DIR) && test -f Makefile \
+      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DENABLE_AUTOMATION=ON $(shell pwd)/ballisticakit-cmake
 	@tools/pcommand update_cmake_prefab_lib standard $(CM_BT_LC) \
       build/cmake/$(CM_BT_LC)
-	@cd build/cmake/$(CM_BT_LC) && $(MAKE) -j$(CPUS) ballisticakitbin
+	@cd $(CMAKE_BUILD_DIR) && $(MAKE) -j$(CPUS) ballisticakitbin
 
 cmake-clean:
-	rm -rf build/cmake/$(CM_BT_LC)
+	rm -rf $(CMAKE_BUILD_DIR)
 
 cmake-server: cmake-server-build
 	cd build/cmake/server-$(CM_BT_LC)/staged && ./ballisticakit_server
 
-cmake-server-build: assets-server meta cmake-server-binary
+cmake-server-build: assets-server codegen cmake-server-binary
 	@$(STAGE_BUILD) -cmakeserver -$(CM_BT_LC) \
       -builddir build/cmake/server-$(CM_BT_LC) \
       build/cmake/server-$(CM_BT_LC)/staged
 	@$(PCOMMANDBATCH) echo BLD \
       Server build complete: BLU build/cmake/server-$(CM_BT_LC)/staged
 
-cmake-server-binary: meta
+cmake-server-binary: codegen
 	@$(PCOMMAND) cmake_prep_dir build/cmake/server-$(CM_BT_LC)
 	@cd build/cmake/server-$(CM_BT_LC) && test -f Makefile \
-      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DHEADLESS=true \
-      $(shell pwd)/ballisticakit-cmake
+      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DHEADLESS=true -DENABLE_AUTOMATION=ON $(shell pwd)/ballisticakit-cmake
 	@tools/pcommand update_cmake_prefab_lib server $(CM_BT_LC) \
       build/cmake/server-$(CM_BT_LC)
 	@cd build/cmake/server-$(CM_BT_LC) && $(MAKE) -j$(CPUS) ballisticakitbin
@@ -1157,7 +1462,7 @@ cmake-server-binary: meta
 cmake-server-clean:
 	rm -rf build/cmake/server-$(CM_BT_LC)
 
-cmake-modular-build: assets-cmake meta cmake-modular-binary
+cmake-modular-build: assets-cmake codegen cmake-modular-binary
 	@$(STAGE_BUILD) -cmakemodular -$(CM_BT_LC) \
       -builddir build/cmake/modular-$(CM_BT_LC) \
       build/cmake/modular-$(CM_BT_LC)/staged
@@ -1167,11 +1472,10 @@ cmake-modular-build: assets-cmake meta cmake-modular-binary
 cmake-modular: cmake-modular-build
 	cd build/cmake/modular-$(CM_BT_LC)/staged && ./ballisticakit
 
-cmake-modular-binary: meta
+cmake-modular-binary: codegen
 	@$(PCOMMAND) cmake_prep_dir build/cmake/modular-$(CM_BT_LC)
 	@cd build/cmake/modular-$(CM_BT_LC) && test -f Makefile \
-      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) \
-      $(shell pwd)/ballisticakit-cmake
+      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DENABLE_AUTOMATION=ON $(shell pwd)/ballisticakit-cmake
 	@tools/pcommand update_cmake_prefab_lib standard $(CM_BT_LC) \
       build/cmake/modular-$(CM_BT_LC)
 	@cd build/cmake/modular-$(CM_BT_LC) && $(MAKE) -j$(CPUS) ballisticakitso
@@ -1182,18 +1486,17 @@ cmake-modular-clean:
 cmake-modular-server: cmake-modular-server-build
 	cd build/cmake/modular-server-$(CM_BT_LC)/staged && ./ballisticakit_server
 
-cmake-modular-server-build: assets-server meta cmake-modular-server-binary
+cmake-modular-server-build: assets-server codegen cmake-modular-server-binary
 	@$(STAGE_BUILD) -cmakemodularserver -$(CM_BT_LC) \
       -builddir build/cmake/modular-server-$(CM_BT_LC) \
       build/cmake/modular-server-$(CM_BT_LC)/staged
 	@$(PCOMMANDBATCH) echo BLD \
       Server build complete: BLU build/cmake/modular-server-$(CM_BT_LC)/staged
 
-cmake-modular-server-binary: meta
+cmake-modular-server-binary: codegen
 	@$(PCOMMAND) cmake_prep_dir build/cmake/modular-server-$(CM_BT_LC)
 	@cd build/cmake/modular-server-$(CM_BT_LC) && test -f Makefile \
-      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DHEADLESS=true \
-      $(shell pwd)/ballisticakit-cmake
+      || cmake -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_EXTRA_ARGS) -DHEADLESS=true -DENABLE_AUTOMATION=ON $(shell pwd)/ballisticakit-cmake
 	@tools/pcommand update_cmake_prefab_lib server $(CM_BT_LC) \
       build/cmake/modular-server-$(CM_BT_LC)
 	@cd build/cmake/modular-server-$(CM_BT_LC) && $(MAKE) \
@@ -1202,17 +1505,12 @@ cmake-modular-server-binary: meta
 cmake-modular-server-clean:
 	rm -rf build/cmake/modular-server-$(CM_BT_LC)
 
-# Stage assets for building/running within CLion.
-clion-staging: assets-cmake resources meta
-	@$(STAGE_BUILD) -cmake -debug build/clion_debug
-	@$(STAGE_BUILD) -cmake -release build/clion_release
-
 # Tell make which of these targets don't represent files.
 .PHONY: cmake cmake-build cmake-clean cmake-server cmake-server-build	\
         cmake-server-clean cmake-modular-build cmake-modular					\
         cmake-modular-binary cmake-modular-clean cmake-modular-server	\
         cmake-modular-server-build cmake-modular-server-binary				\
-        cmake-modular-server-clean clion-staging
+        cmake-modular-server-clean
 
 
 ################################################################################
@@ -1267,22 +1565,125 @@ docker-clean:
 
 ################################################################################
 #                                                                              #
+#                                Linux Portable                                #
+#                                                                              #
+################################################################################
+
+# Self-contained Linux builds for Steam and the downloads page, built in
+# Valve's Steam Runtime SDK container (sniper on x86_64, Steam Runtime 4
+# on arm64) instead of against the build host's libraries. See
+# docs/initiatives/linux-portable-builds.md. (The cmake side,
+# -DPORTABLE=ON, is public; these targets lean on our build hosts.)
+
+
+################################################################################
+#                                                                              #
 #                                   Flatpak                                    #
 #                                                                              #
 ################################################################################
 
-flatpak-linux: env
-	mkdir build/flatpak -p
-	flatpak-builder --repo=./.cache/flatpak/repo \
-	--force-clean --keep-build-dirs \
+# Everything a flatpak build would otherwise download or generate
+# mid-build: built assets, resources, the prefab plus lib for each
+# flatpak arch, the app icon, and releases.xml. The build sandbox has no
+# network (Flathub forbids it), so these have to be in the tree it is
+# handed: the local tree for flatpak-linux, or the release's
+# prebuilt-inputs archive (below) for Flathub.
+FLATPAK_ICON = pconfig/flatpak/net.froemling.bombsquad.png
+FLATPAK_RELEASES = pconfig/flatpak/net.froemling.bombsquad.releases.xml
+
+flatpak-prefetch: assets-cmake resources $(FLATPAK_ICON) $(FLATPAK_RELEASES) \
+ build/prefab/lib/linux_x86_64_gui/release/libballisticaplus.a \
+ build/prefab/lib/linux_arm64_gui/release/libballisticaplus.a
+
+# AppStream release history, generated from CHANGELOG.md (not in git).
+# This lists the newest changelog versions; the release workflow runs
+# flatpak_add_release with its tag first, so a release's archive stops
+# at that release.
+$(FLATPAK_RELEASES): CHANGELOG.md
+	$(PCOMMAND) flatpak_add_release
+
+# The app icon isn't in git; fetch it, checksum-verified.
+$(FLATPAK_ICON):
+	curl -fsSL -o $@.tmp \
+ https://files.ballistica.net/bombsquad/promo/BombSquadIcon512.png
+	echo "c950d1b62da2714b1ed1afc42244f7e192be23172c89b6fa3e6eaaca8e45a89a" \
+ " $@.tmp" | sha256sum -c -
+	mv $@.tmp $@
+
+# Pack what flatpak-prefetch produced into
+# build/flatpak/bombsquad_prebuilt_inputs.tar.xz: the parts of
+# a Flathub build's tree that are not in git. Flathub builds take the
+# source from git at the release tag and lay this archive over it; see
+# flatpak_prebuilt_inputs and generate_flathub_manifest in
+# tools/batools/pcommands3.py.
+flatpak-prebuilt-inputs: flatpak-prefetch
+	$(PCOMMAND) flatpak_prebuilt_inputs
+
+# Flatpak builds use Flathub's own packaged flatpak-builder
+# (org.flatpak.Builder, installed by flatpak-deps), not the distro's.
+# It bundles a current flatpak, which the manifest's conditional
+# finish-args (--device-if) need (1.17+; Ubuntu 26.04 ships 1.16), and
+# it's the tooling Flathub itself builds with. It installs dependencies
+# through flatpak's D-Bus services, so it needs a session bus; where
+# there is none (CI runners), dbus-run-session starts one for it.
+FLATPAK_BUILDER ?= $(if $(DBUS_SESSION_BUS_ADDRESS),,dbus-run-session) \
+ flatpak run org.flatpak.Builder
+
+# One-time setup for flatpak-linux, run by hand (or as its own CI step)
+# since it changes your user flatpak installation: installs (or updates)
+# org.flatpak.Builder plus the SDK, runtime and extensions the manifest
+# names, from the flathub remote, so their versions live only in the
+# manifest. Adding that remote is left to you.
+flatpak-deps:
+	@flatpak remote-list --user --columns=name | grep -qx flathub || { \
+ echo "Error: no 'flathub' flatpak remote for your user. Add it with:"; \
+ echo "  flatpak remote-add --user --if-not-exists flathub" \
+ "https://flathub.org/repo/flathub.flatpakrepo"; \
+ echo "then re-run 'make flatpak-deps'."; \
+ exit 1; }
+	flatpak install --user --noninteractive --or-update flathub \
+	org.flatpak.Builder
+	$(FLATPAK_BUILDER) --user --install-deps-from=flathub --install-deps-only \
 	--state-dir=./.cache/flatpak/flatpak-builder \
 	./.cache/flatpak/build_dir \
-	config/flatpak/net.froemling.bombsquad.yml
+	pconfig/flatpak/net.froemling.bombsquad.yml
+
+# Needs the SDK etc. installed first; see flatpak-deps.
+# --disable-rofiles-fuse: the sandboxed org.flatpak.Builder can't start
+# rofiles-fuse on GitHub's x86_64 runners ("fusermount: file descriptor
+# 4 is not a socket"); it's only a guard against build commands
+# modifying cached files, so builds don't need it.
+flatpak-linux: flatpak-prefetch
+	mkdir build/flatpak -p
+	$(FLATPAK_BUILDER) --repo=./.cache/flatpak/repo \
+	--force-clean --keep-build-dirs --disable-rofiles-fuse \
+	--state-dir=./.cache/flatpak/flatpak-builder \
+	./.cache/flatpak/build_dir \
+	pconfig/flatpak/net.froemling.bombsquad.yml
 	flatpak build-bundle ./.cache/flatpak/repo \
 	build/flatpak/bombsquad.flatpak net.froemling.bombsquad
 
 flatpak-generate-flathub-manifest:
 	$(PCOMMAND) generate_flathub_manifest
+
+# Regenerate the offline Python build environment the flatpak builds
+# use: pconfig/requirements_build_lock.txt (the requirements_build.txt
+# roots, pinned to the versions in requirements_lock.txt) and the
+# flatpak-builder module that supplies uv plus a wheel for each of its
+# packages. Both outputs are committed; run this (and commit the
+# result) after changing either requirements file. Deliberately not a
+# file rule: the offline flatpak build must never try to re-resolve.
+flatpak-build-env: env
+	@uv pip compile --universal --generate-hashes --quiet \
+ --python $(VENV_PYTHON) \
+ -c pconfig/requirements_lock.txt \
+ pconfig/requirements_build.txt -o pconfig/requirements_build_lock.txt
+	$(PCOMMAND) generate_flatpak_build_env
+
+# Pin the latest uv release for flatpak builds (pconfig/flatpak/uv.json).
+# Part of 'make upgrade'; run flatpak-build-env afterward to use it.
+flatpak-uv-upgrade: env
+	$(PCOMMAND) flatpak_uv_upgrade
 
 flatpak-clean:
 	rm build/flatpak -rf
@@ -1323,7 +1724,7 @@ LAZYBUILDDIR = .cache/lazybuild
 # Things to ignore when doing root level cleans. Note that we exclude build
 # and just blow that away manually; it might contain git repos or other things
 # that can confuse git.
-ROOT_CLEAN_IGNORES = --exclude=config/localconfig.json \
+ROOT_CLEAN_IGNORES = --exclude=pconfig/localconfig.json \
   --exclude=.spinoffdata \
   --exclude=/build
 
@@ -1333,7 +1734,7 @@ CHECK_CLEAN_SAFETY = $(PCOMMAND) check_clean_safety
 TOOL_CFG_INST = $(PCOMMAND) tool_config_install
 
 # Anything required for tool-config generation.
-TOOL_CFG_SRC = tools/efrotools/toolconfig.py config/projectconfig.json \
+TOOL_CFG_SRC = tools/efrotools/toolconfig.py pconfig/projectconfig.json \
  tools/pcommand
 
 # Anything that should trigger an environment-check when changed.
@@ -1343,75 +1744,143 @@ ENV_SRC = tools/batools/build.py .venv/.efro_venv_complete
 # This is an env dependency so should not itself depend on env.
 tools/pcommand: tools/efrotools/genwrapper.py .venv/.efro_venv_complete
 	@echo Generating tools/pcommand...
-	@PYTHONPATH=tools python3 -m \
+	@PYTHONPATH=tools .venv/bin/$(VENV_PYTHON) -m \
  efrotools.genwrapper pcommand batools.pcommandmain tools/pcommand
 
 # Generate a cloudshell script hard-coded to use our virtual environment.
 # This is an env dependency so should not itself depend on env.
 tools/cloudshell: tools/efrotools/genwrapper.py .venv/.efro_venv_complete
 	@echo Generating tools/cloudshell...
-	@PYTHONPATH=tools python3 -m \
+	@PYTHONPATH=tools .venv/bin/$(VENV_PYTHON) -m \
  efrotools.genwrapper cloudshell efrotoolsinternal.cloudshell tools/cloudshell
 
 # Generate a bacloud script hard-coded to use our virtual environment.
 # This is an env dependency so should not itself depend on env.
 tools/bacloud: tools/efrotools/genwrapper.py .venv/.efro_venv_complete
 	@echo Generating tools/bacloud...
-	@PYTHONPATH=tools python3 -m \
- efrotools.genwrapper bacloud batools.bacloud tools/bacloud
+	@PYTHONPATH=tools .venv/bin/$(VENV_PYTHON) -m \
+ efrotools.genwrapper bacloud bacommontools.bacloud tools/bacloud
 
-.clang-format: config/toolconfigsrc/clang-format $(TOOL_CFG_SRC)
+.clang-format: pconfig/toolconfigsrc/clang-format $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.pylintrc: config/toolconfigsrc/pylintrc $(TOOL_CFG_SRC)
+.pylintrc: pconfig/toolconfigsrc/pylintrc $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.projectile: config/toolconfigsrc/projectile $(TOOL_CFG_SRC)
+.projectile: pconfig/toolconfigsrc/projectile $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.editorconfig: config/toolconfigsrc/editorconfig $(TOOL_CFG_SRC)
+.editorconfig: pconfig/toolconfigsrc/editorconfig $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.dir-locals.el: config/toolconfigsrc/dir-locals.el $(TOOL_CFG_SRC)
+.dir-locals.el: pconfig/toolconfigsrc/dir-locals.el $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.rgignore: config/toolconfigsrc/rgignore $(TOOL_CFG_SRC)
+.rgignore: pconfig/toolconfigsrc/rgignore $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.mypy.ini: config/toolconfigsrc/mypy.ini $(TOOL_CFG_SRC)
+.mypy.ini: pconfig/toolconfigsrc/mypy.ini $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
-.pyrightconfig.json: config/toolconfigsrc/pyrightconfig.toml $(TOOL_CFG_SRC)
+.pyrightconfig.json: pconfig/toolconfigsrc/pyrightconfig.toml $(TOOL_CFG_SRC)
 	@$(TOOL_CFG_INST) $< $@
 
 # Set this to 1 to skip environment checks.
 SKIP_ENV_CHECKS ?= 0
 
-VENV_PYTHON ?= python3.13
+VENV_PYTHON ?= python3.14
+
+# Lockfile the project venv is installed from. Override this to build a
+# reduced venv; the flatpak/flathub packaging builds set it to
+# pconfig/requirements_build_lock.txt, which carries only what compiling
+# the app actually reaches and so can be vendored for an offline build.
+# A venv built that way is deliberately missing the linters, type
+# checkers and test tooling, so `make check`/`make test` will not run
+# against it.
+VENV_LOCK ?= pconfig/requirements_lock.txt
 
 # Increment this to force all downstream venvs to fully rebuild. Useful after
 # removing requirements since upgrading venvs in place will never uninstall
-# stuff.
-VENV_STATE = 3
+# stuff, after switching the venv's installer (e.g. pip → uv), or after
+# switching the lockfile shape (e.g. plain requirements.txt → hash-locked
+# requirements_lock.txt).
+VENV_STATE = 5
 
-# Update our virtual environment whenever reqs changes, Python version
-# changes, our venv's Python symlink breaks (can happen for minor Python
-# updates), or explicit state number changes. This is a dependency of env so
-# should not itself depend on env.
+# requirements_lock.txt is the auto-generated, hash-locked
+# companion to requirements.txt — every transitive dep pinned to
+# an exact version with multi-platform wheel hashes. Committed
+# alongside requirements.txt; do not hand-edit.
+#
+# Make's normal dependency tracking handles regeneration: editing
+# requirements.txt makes requirements_lock.txt stale, and any
+# subsequent ``make env`` (or explicit ``make venv-upgrade``)
+# regenerates it.
+#
+# ``--universal`` makes the lockfile cross-platform (we run on
+# macOS arm64+x86_64 and Linux x86_64+aarch64); ``--generate-hashes``
+# embeds per-wheel SHA256 hashes that uv verifies on install.
+#
+# (Note: PEP 751's ``pylock.toml`` is the eventual standardized
+# successor to this format. uv supports installing from pylock.toml
+# but that path is currently labeled experimental — switch when
+# uv graduates it.)
+pconfig/requirements_lock.txt: pconfig/requirements.txt
+	@command -v uv >/dev/null \
+ || (echo 'uv not found on PATH.' \
+ && echo 'Install via your package manager (brew install uv) or' \
+ && echo 'run: curl -LsSf https://astral.sh/uv/install.sh | sh' \
+ && exit 1)
+	@echo Regenerating pconfig/requirements_lock.txt from pconfig/requirements.txt...
+# Pass ``--python $(VENV_PYTHON)`` so the resolver always sees the
+# same interpreter as the eventual install. Without this, uv falls
+# back to whatever Python is on PATH or auto-detected from a venv
+# in cwd — which makes the lockfile contents depend on whether
+# .venv exists at compile time (libcst, e.g., declares
+# environment-marker-conditional deps that change with the
+# resolver's view of the target Python).
+# ``UV_COMPILE_UPGRADE`` is empty for a normal (minimal) re-resolve and
+# ``--upgrade`` when invoked from venv-upgrade; see the comment on that
+# target for why the two cases are kept apart.
+	@uv pip compile --universal --generate-hashes --quiet \
+ $(UV_COMPILE_UPGRADE) \
+ --python $(VENV_PYTHON) \
+ pconfig/requirements.txt -o pconfig/requirements_lock.txt
+
+# Update our virtual environment whenever the lockfile changes,
+# Python version changes, our venv's Python symlink breaks (can
+# happen for minor Python updates), or explicit state number
+# changes. This is a dependency of env so should not itself depend
+# on env.
+#
+# Uses uv (https://docs.astral.sh/uv/) as the venv builder + package
+# installer; ~10x faster than stock pip on cold installs and gives us a
+# single-resolver story across the fleet. The install reads from
+# requirements_lock.txt with ``--require-hashes`` so uv refuses to
+# install if any byte mismatches the committed hash. uv does not
+# install pip into the venv by default — anything that needs to
+# install packages should go through ``uv pip install`` rather
+# than ``.venv/bin/pip``.
 .venv/.efro_venv_complete: \
-      config/requirements.txt \
+      $(VENV_LOCK) \
       tools/efrotools/pyver.py \
       .venv/bin/$(VENV_PYTHON) \
       .venv/.efro_venv_state_$(VENV_STATE)
+# Hard-require uv up front with a friendly install pointer; failing here
+# is much clearer than failing inside a recipe several lines down.
+	@command -v uv >/dev/null \
+ || (echo 'uv not found on PATH.' \
+ && echo 'Install via your package manager (brew install uv) or' \
+ && echo 'run: curl -LsSf https://astral.sh/uv/install.sh | sh' \
+ && exit 1)
 # Update venv in place when possible; otherwise create from scratch.
 	@[ -f .venv/bin/$(VENV_PYTHON) ] \
  && [ -f .venv/.efro_venv_state_$(VENV_STATE) ] \
  && echo Updating existing $(VENV_PYTHON) virtual environment in \'.venv\'... \
  || (echo Creating new $(VENV_PYTHON) virtual environment in \'.venv\'... \
- && rm -rf .venv && $(VENV_PYTHON) -m venv .venv \
+ && rm -rf .venv && uv venv --python $(VENV_PYTHON) .venv \
  && touch .venv/.efro_venv_state_$(VENV_STATE))
-	.venv/bin/pip install --upgrade pip
-	.venv/bin/pip install -r config/requirements.txt
+	uv pip install --python .venv/bin/$(VENV_PYTHON) --require-hashes \
+ -r $(VENV_LOCK)
 	@touch .venv/.efro_venv_complete # Done last to signal fully-built venv.
 	@echo Project virtual environment for $(VENV_PYTHON) at .venv is ready to use.
 
@@ -1443,9 +1912,9 @@ $(PCOMMANDBATCHBIN): $(PCOMMANDBATCHSRC) $(PCOMMAND)
 CM_BT_LC = $(shell echo $(CMAKE_BUILD_TYPE) | tr A-Z a-z)
 
 # Eww; no way to do multi-line constants in make without spaces :-(
-_WMSBE_1 = \"C:\\Program Files\\Microsoft Visual Studio\\2022
+_WMSBE_1 = \"C:\\Program Files\\Microsoft Visual Studio\\18
 _WMSBE_2 = \\Community\\MSBuild\\Current\\Bin\\MSBuild.exe\"
-_WMSBE_1B = /mnt/c/Program Files/Microsoft Visual Studio/2022
+_WMSBE_1B = /mnt/c/Program Files/Microsoft Visual Studio/18
 _WMSBE_2B = /Community/MSBuild/Current/Bin/MSBuild.exe
 
 # Sets WSL build type to the user's choice (defaults to Windows).
@@ -1455,7 +1924,7 @@ WSLL=BA_WSL_TARGETS_WINDOWS=0
 # Sets WSL build type to Windows.
 WSLW=BA_WSL_TARGETS_WINDOWS=1
 
-VISUAL_STUDIO_VERSION = -property:VisualStudioVersion=17
+VISUAL_STUDIO_VERSION = -property:VisualStudioVersion=18
 WIN_MSBUILD_EXE = $(_WMSBE_1)$(_WMSBE_2)
 WIN_MSBUILD_EXE_B = "$(_WMSBE_1B)$(_WMSBE_2B)"
 WIN_POWERSHELL_EXE_B = /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
@@ -1464,7 +1933,23 @@ WINPLT = $(WINDOWS_PLATFORM)
 WINCFG = $(WINDOWS_CONFIGURATION)
 WINCFGLC = $(shell echo $(WINDOWS_CONFIGURATION) | tr A-Z a-z)
 
-# When using CLion, our cmake dir is root. Expose .clang-format there too.
+# Visual C++ runtime dlls sitting next to the exe for the current
+# windows configuration and platform (see WIN_CRT_DLLS_x64 and friends;
+# none for Debug).
+ifeq ($(WINDOWS_CONFIGURATION),Release)
+  WIN_CRT_DLLS = $(WIN_CRT_DLLS_$(WINDOWS_PLATFORM))
+else
+  WIN_CRT_DLLS =
+endif
+
+# The above as cloudshell --out args, for pulling them back from a
+# cloud build alongside the exe.
+WIN_CRT_OUT_ARGS = $(foreach f,$(WIN_CRT_DLLS),--out \
+ build/windows/$(WINCFG)_$(WINPLT)/$(f))
+
+# Our cmake dir acts as a secondary project root for some IDEs/tools.
+# Expose .clang-format there too so clangd picks it up for files whose
+# paths resolve through ballisticakit-cmake.
 ballisticakit-cmake/.clang-format: .clang-format
 	@mkdir -p ballisticakit-cmake
 	@cd ballisticakit-cmake && ln -sf ../.clang-format .
@@ -1487,7 +1972,7 @@ ballisticakit-cmake/.clang-format: .clang-format
 	@$(PCOMMANDBATCH) echo BLU Created compile commands db at $@
 
 _windows-wsl-build: env
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	$(WIN_MSBUILD_EXE_B) \
    $(shell $(PCOMMAND) wsl_path_to_win --escape \
    ballisticakit-windows/$(WINPRJ)/BallisticaKit$(WINPRJ).vcxproj) \
@@ -1498,7 +1983,7 @@ _windows-wsl-build: env
 	@$(PCOMMAND) echo BLU BLD Built build/windows/BallisticaKit$(WINPRJ).exe.
 
 _windows-wsl-rebuild: env
-	@$(PCOMMAND) wsl_build_check_win_drive
+	@$(PCOMMAND) wsl_build_check $(WIN_MSBUILD_EXE_B)
 	$(WIN_MSBUILD_EXE_B) \
    $(shell $(PCOMMAND) wsl_path_to_win --escape \
     ballisticakit-windows/$(WINPRJ)/BallisticaKit$(WINPRJ).vcxproj) \

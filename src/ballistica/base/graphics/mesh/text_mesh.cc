@@ -16,13 +16,17 @@ namespace ballistica::base {
 // drawn just above text itself).
 static constexpr bool kDebugShowTexturePages{false};
 
-TextMesh::TextMesh() : MeshIndexedDualTextureFull(MeshDrawType::kStatic) {}
+TextMesh::TextMesh() : MeshIndexedDualTextureFull(MeshDrawType::kStatic) {
+  set_is_text(true);
+}
 
 void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
                        VAlign alignment_v, bool big, uint32_t min_val,
                        uint32_t max_val, TextMeshEntryType entry_type,
-                       TextPacker* packer) {
-  if (text_in == text_) {
+                       int font_page, TextPacker* packer) {
+  // (An incomplete build must be allowed to re-run with the same text
+  // once its deferred measures come in.)
+  if (text_in == text_ && complete_) {
     // Covers corner case where we assign a new string to empty.
     if (text_in.empty()) {
       SetEmpty();
@@ -30,6 +34,7 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
     return;
   }
   text_ = text_in;
+  complete_ = true;
 
   assert(Utils::IsValidUTF8(text_));
 
@@ -76,13 +81,9 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
   float char_width;
   float char_height;
   float row_height;
-  float char_offset_h;
-  float char_offset_v;
 
   char_width = char_height = 32.0f;
   row_height = kTextRowHeight;
-  char_offset_h = -3.0f;
-  char_offset_v = 7.0f;
   uint32_t char_val;
   float line_length;
 
@@ -114,17 +115,17 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
 
   switch (alignment_v) {
     case VAlign::kNone:
-      y_offset = b + char_offset_v;
+      y_offset = b + kTextBaselineHeight;
       break;
     case VAlign::kTop:
-      y_offset = b + char_offset_v + (t - b) - row_height;
+      y_offset = b + kTextBaselineHeight + (t - b) - row_height;
       break;
     case VAlign::kCenter:
-      y_offset =
-          b + char_offset_v + ((t - b) / 2) + (text_height / 2) - row_height;
+      y_offset = b + kTextBaselineHeight + ((t - b) / 2) + (text_height / 2)
+                 - row_height;
       break;
     case VAlign::kBottom:
-      y_offset = b + char_offset_v + text_height - row_height;
+      y_offset = b + kTextBaselineHeight + text_height - row_height;
       break;
     default:
       throw Exception();
@@ -146,10 +147,13 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
     if (first_char || char_val == '\n') {
       // If we've been building an os-span, add it to the text-packer.
       if (char_val == '\n' && !os_span.empty()) {
-        Rect r2;
-        float width;
+        Rect r2{};
+        float width{};
         std::string s = Utils::UTF8FromUnicode(os_span);
-        g_base->text_graphics->GetOSTextSpanBoundsAndWidth(s, &r2, &width);
+        if (!g_base->text_graphics->TryGetOSTextSpanBoundsAndWidth(s, &r2,
+                                                                   &width)) {
+          complete_ = false;  // Placeholder values; rebuilt when warm.
+        }
         if (packer) {
           packer->AddSpan(s, x_offset, y_offset, r2);
         }
@@ -158,7 +162,7 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
 
       switch (alignment_h) {
         case HAlign::kLeft:
-          x_offset = l + char_offset_h;
+          x_offset = l;
           break;
         case HAlign::kCenter:
         case HAlign::kRight: {
@@ -192,13 +196,19 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
               // (to reduce the number of times we switch back and forth)
               if (TextGraphics::IsOSDrawableAscii(val) && !os_span_l.empty()) {
                 os_span_l.push_back(val);
-              } else if (TextGraphics::Glyph* g =
+              } else if (const TextGraphics::Glyph* g =
                              g_base->text_graphics->GetGlyph(val, big)) {
                 // Flipping back to glyphs; if we had been building an os_span,
                 // tally it.
                 if (!os_span_l.empty()) {
+                  Rect r2{};
+                  float width{};
                   std::string s = Utils::UTF8FromUnicode(os_span_l);
-                  line_length += g_base->text_graphics->GetOSTextSpanWidth(s);
+                  if (!g_base->text_graphics->TryGetOSTextSpanBoundsAndWidth(
+                          s, &r2, &width)) {
+                    complete_ = false;
+                  }
+                  line_length += width;
                   os_span_l.clear();
                 }
                 line_length += char_width * g->advance;
@@ -215,14 +225,20 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
 
           // Add final os_span if there is one.
           if (!os_span_l.empty()) {
+            Rect r2{};
+            float width{};
             std::string s = Utils::UTF8FromUnicode(os_span_l);
-            line_length += g_base->text_graphics->GetOSTextSpanWidth(s);
+            if (!g_base->text_graphics->TryGetOSTextSpanBoundsAndWidth(
+                    s, &r2, &width)) {
+              complete_ = false;
+            }
+            line_length += width;
             os_span_l.clear();
           }
           if (alignment_h == HAlign::kCenter) {
-            x_offset = l + char_offset_h + ((r - l) / 2) - (line_length / 2);
+            x_offset = l + ((r - l) / 2) - (line_length / 2);
           } else {
-            x_offset = l + char_offset_h + (r - l) - line_length;
+            x_offset = l + (r - l) - line_length;
           }
           break;
         }
@@ -247,28 +263,42 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
             && (char_val >= 0xE000 && char_val <= 0xF8FF)) {
           draw = false;
         }
+        // An extras page draws just the custom glyphs whose data puts
+        // them on it (pages don't follow codepoints).
+        if (entry_type == TextMeshEntryType::kExtras
+            && (!TextGraphics::IsSpecialChar(char_val)
+                || TextGraphics::SpecialCharFontPage(char_val) != font_page)) {
+          draw = false;
+        }
 
         // Special case: if we're already doing an OS-span, tack certain
         // chars onto it instead of switching back to glyph mode.
         // (to reduce the number of times we switch back and forth)
         if (TextGraphics::IsOSDrawableAscii(char_val) && !os_span.empty()) {
           os_span.push_back(char_val);
-        } else if (TextGraphics::Glyph* glyph =
+        } else if (const TextGraphics::Glyph* glyph =
                        g_base->text_graphics->GetGlyph(char_val, big)) {
           // If we had been building up an OS-text span,
           // commit it since we're flipping to glyphs now.
           if (!os_span.empty()) {
-            Rect r2;
-            float width;
+            Rect r2{};
+            float width{};
             std::string s = Utils::UTF8FromUnicode(os_span);
-            g_base->text_graphics->GetOSTextSpanBoundsAndWidth(s, &r2, &width);
+            if (!g_base->text_graphics->TryGetOSTextSpanBoundsAndWidth(
+                    s, &r2, &width)) {
+              complete_ = false;  // Placeholder values; rebuilt when warm.
+            }
             if (packer) packer->AddSpan(s, x_offset, y_offset, r2);
             x_offset += width;
             os_span.clear();
           }
 
-          // Draw this glyph.
-          if (draw) {
+          // Draw this glyph. Zero-area glyphs (spaces, and anything else
+          // whose metrics carry no ink) still advance the pen but emit no
+          // geometry; a fully-transparent quad costs vertices and blended
+          // fragments for nothing. The buffers are trimmed to what we
+          // actually write below, so skipping is safe.
+          if (draw && glyph->x_size > 0.0f && glyph->y_size > 0.0f) {
             float v_min = glyph->tex_min_y;
             float v_max = glyph->tex_max_y;
             float u_min = glyph->tex_min_x;
@@ -355,10 +385,13 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
   // Commit any final OS-text span (can skip this if we're not
   // the one drawing OS text).
   if ((!os_span.empty()) && packer) {
-    Rect r2;
-    float width;
+    Rect r2{};
+    float width{};
     std::string s = Utils::UTF8FromUnicode(os_span);
-    g_base->text_graphics->GetOSTextSpanBoundsAndWidth(s, &r2, &width);
+    if (!g_base->text_graphics->TryGetOSTextSpanBoundsAndWidth(s, &r2,
+                                                               &width)) {
+      complete_ = false;  // Placeholder values; rebuilt when warm.
+    }
     packer->AddSpan(s, x_offset, y_offset, r2);
     os_span.clear();
   }
@@ -472,8 +505,7 @@ void TextMesh::SetText(const std::string& text_in, HAlign alignment_h,
         *index32++ = index_offset + 2;
       }
 
-      // Fudge-factor for lining OS-spans up with our stuff.
-      x_offset = i.x + 3.0f;
+      x_offset = i.x;
       y_offset = i.y;
 
       // Bot left.

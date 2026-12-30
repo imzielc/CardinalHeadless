@@ -1,4 +1,918 @@
-### 1.7.61 (build 22767, api 9, 2026-03-15)
+### 1.8.10 (build 23098, api 9, 2026-11-24)
+- Fixed an error (and no cheer sound) when a tournament result message
+  arrived.
+- Assets can now be loaded from 'textures', 'audio', 'meshes', and
+  'data' dirs within the mods dir. These replace the 'textures2',
+  'audio2', 'meshes2', and 'data2' locations that were searched in
+  ba_data previously. As of 1.8, Android builds load assets directly
+  from the .apk file which makes placing modded assets in ba_data
+  difficult; this should make things easier. I still encourage you to
+  migrate to asset packages, but this should allow old-style modding to
+  continue working.
+- Android mods folder is now accessible from the Files app. The 'Show
+  Mods Folder' button in settings will take you there.
+- Loose textures in the mods dir now use the same formats on iOS as
+  on Android: '.ktx' files (ETC2/ETC1), which iOS GPUs read natively.
+  Desktop builds still use '.dds' (DXT1/DXT5). Support for '.pvr'
+  (PVRTC) textures has been removed; it was never really used. KTX2
+  textures with modern formats like ASTC and BC7 are available through
+  asset packages.
+- Asset-package resolves now retry transient network failures for a
+  set time instead of a set number of attempts: 30 seconds for
+  interactive clients and 2 minutes for headless servers, which
+  previously gave up and exited after about 12 seconds of a brief
+  connection outage at boot.
+- Server commands that arrive after the app has begun shutting down are
+  now ignored quietly instead of raising an error.
+- The seasonal art over the store button (Santa in December) is now
+  chosen and supplied by the server as a depiction, so new occasions can
+  be added without a client update. It also no longer disappears when
+  the root UI is rebuilt.
+
+### 1.8.9 (build 23093, api 9, 2026-11-20)
+- Games are now hosted on protocol 57 by default, and 57 is the oldest
+  protocol a game can be hosted on. Players on 1.8.0 through 1.8.4 need
+  to update to join games hosted on this version or newer.
+- For modders: when an asset package the game loads has been scheduled
+  for deletion by its owner, the game now logs a warning saying when it
+  goes away, so mods using it can move off it in time.
+
+### 1.8.8 (build 23090, api 9, 2026-11-19)
+- Retranslated the game's text in every language from scratch under new,
+  more detailed translation guidelines. Translations are more accurate
+  and more consistent, use the same names for game terms (characters,
+  modes, items) everywhere, and use a friendlier, informal tone where
+  the language allows it.
+- Fixed spazzes having no arms or legs for players who joined a game
+  mid-round on a server using legacy spaz physics.
+
+### 1.8.7 (build 23089, api 9, 2026-11-04)
+- Fixed local network play on Android 17, which now requires a
+  permission for local network access. The game asks for it when you
+  open Gather, and shows a warning with a way to grant it wherever
+  local play needs it. Also fixed nearby-game discovery on devices
+  (such as Pixels) that filter broadcast traffic.
+- Reworked nearby-game discovery. Games now find each other through
+  Bonjour/NSD (DNS-SD) as well as LAN broadcast, on Apple platforms,
+  Android and Windows, so the Nearby tab works on networks that drop
+  broadcasts, and finds hosts on non-default ports. Each device is
+  listed once however many ways it was found, joined by its fastest
+  address. IPv6 addresses (including link-local) work, so nearby play
+  works on IPv6-only networks too. Discovery sends far less traffic
+  than before, and copes better with lost packets on Wi-Fi.
+- Joins and Public-tab pings now go through the system resolver, so
+  joining by IPv4 address works on IPv6-only (NAT64) networks, and
+  host names work as addresses. A join with several addresses for one
+  host races them and uses the first to answer.
+- Fixed Windows hosts dropping their game sockets for a second
+  whenever a device they had sent to went away (and re-advertising
+  themselves each time, which left stale duplicate entries in other
+  devices' Nearby lists).
+- Fixed 'That player is no longer here' on the stats Connection page
+  in solo games.
+- Team red no longer shows as coral in screen messages, the
+  scoreboard, player names and a few other spots.
+- Text and images drawn over toolbar buttons (achievement percent,
+  party count) now move with device tilt exactly as their button does.
+- Music from the classic game no longer keeps playing after switching
+  to another app mode.
+- Android: the app's name and native dialog text (and, on Apple
+  platforms, the local-network permission prompt) are now translated
+  from the same asset-package strings as everything else. Ethernet-only
+  Android TV boxes are supported again.
+- Linux: the game now asks for an OpenGL 3.2+ core profile (falling
+  back to the old request), fixing "OpenGL too old" on some Mesa
+  drivers.
+- iOS/tvOS: a shutdown via SIGTERM now exits cleanly instead of hitting
+  a fatal error.
+- New `babase.app.nearby` subsystem (`NearbyScan`, `NearbyHost`,
+  `NearbyRoute`) for nearby-host discovery, and
+  `babase.DualStackUDPEndpoint` (IPv4 and IPv6 sockets as one asyncio
+  endpoint). `bascenev1.connect_to_party()` takes a list of addresses.
+  The old `host_scan_cycle()` / `end_host_scanning()` are removed.
+- New `REMOTE_GAME_QUERY_V2` / `RESPONSE_V2` packets carry the game's
+  app-instance uuid, so remote-app answers merge with game answers.
+- App modes now declare which networking they want (classic game
+  networking, remote-app server), and sockets open and close to match.
+  New `remote` and `squads` feature sets; `RemoteAppMode` turns a device
+  into a controller for a nearby game (a placeholder for the future
+  BombSquad Remote).
+
+### 1.8.6 (build 23082, api 9, 2026-10-29)
+- Dedicated servers (server mode) no longer count themselves as a party
+  member: they leave themselves out of the party roster clients see,
+  and out of the party size and max size they report and enforce.
+  `max_party_size` in server configs is now the max number of client
+  devices (its default goes from 6 to 5 to match); older configs that
+  added one for the server will now allow one extra device. Regular
+  hosts still count themselves, since they're playing too.
+- Fixed several reference cycles that kept dropped or failed cloud
+  connections (and any doc-ui page whose request was in flight when one
+  dropped) in memory until the next garbage-collection pass: closing a
+  connection that timed out, connection attempts that timed out during
+  their opening handshake, and doc-ui fetch errors.
+- Writing the meta-scan cache no longer leaves a reference cycle behind
+  (it used `json.dump()`, which goes through Python's pure-Python
+  encoder); this was most of the "Explicit gc pass handled N objects"
+  warning many 1.8.5 installs logged on their first launch.
+- The garbage-collection warning threshold no longer counts the
+  leftovers of classes a module replaced as it was imported (the
+  stdlib's `@enum._simple_enum` does this for `uuid.SafeUUID`,
+  `re.RegexFlag` and others). They are unavoidable one-time residue;
+  the log line still reports them, as "(N of them import residue, not
+  counted)".
+- Garbage-collection reports now say where any collected asyncio
+  transports were connected (peer address, protocol chain, closing
+  state). A transport only reaches the collector if something
+  abandoned it without closing it, so this points at the culprit.
+
+### 1.8.5 (build 23079, api 9, 2026-10-28)
+- Asset downloads now connect to the IP address the cloud connection
+  already reached the node at, instead of looking the node's name up
+  again, so they no longer fail on flaky DNS while everything else
+  works (a retry still looks the name up, as a different path). Failed
+  downloads now log what kind of failure each attempt was (dns,
+  connect, read-timeout, tls, ...), which path it took, and how many
+  bytes arrived, and slow-resolve summaries count blobs fetched,
+  failed, retried and fetched via IP.
+- Doc-ui button rows have a new `GRID` layout: equal-size cells that
+  wrap onto as many lines as it takes, with up/down navigation
+  following columns. A grid scales everything alike to span its row's
+  width (up to fill the room beside its columns, or down to fit one
+  more), within `grid_min_scale`/`grid_max_scale`. Builds predating
+  grids show them as a scrolling row.
+- Doc-ui pages control their own look: `Page.h_inset`/`v_inset`,
+  `button_color` and `default_button_color`, plus `background_color`
+  and `cancel_button_color` on `Browse` and `Popup` for the window
+  around them (build 23075; older builds use the usual look). Every
+  window layout now promises its pages a content rect of a known size
+  (the `bacommon.docui.v2` `*_CONTENT_*` constants), and selecting a
+  row scrolls its must-show area fully into view. New debug toggles
+  draw layout rects, row parts and show areas
+  (`bauiv1.debugrectwidget()` draws such rects in general).
+- Doc-ui spacing is set by kind: `Page.spacing` gives the room around
+  titles, subtitles, footnotes, button rows, control rows and sections
+  (the larger side wins; container edges get none), and
+  `Page.row_spacing` is now a flat override. New standalone rows
+  (`TitleRow`, `SubtitleRow`, `FootnoteRow`, `HeaderRow`, `FooterRow`)
+  attach to the row beside them and lay out exactly as that row's own
+  title, footnote or bands would (build 23075; older builds skip them).
+- Client doc-ui controllers can open a page of another doc-ui domain
+  on top of their window from one of their own local-actions
+  (`TypedDocUIController.browse_from()`; Back returns to the page the
+  press came from). Get More Characters/Icons now open the store this
+  way instead of replacing the profile editor.
+- `WIDE_TALL` is now the default doc-ui window layout everywhere: for
+  routes (`DocUIRoute.get_window_layout()`), `Browse.layout`, host-ui
+  buttons, and windows opened with none. It's also what a layout the
+  client doesn't know shows as (previously `LARGE`, or `WIDE` for host
+  buttons). On the wire an omitted layout still means what it always
+  has.
+- The teams/free-for-all playlist browser now shows its playlists as a
+  grid instead of one long sideways-scrolling row, opening in a taller
+  or full-size window as the number of playlists grows.
+- Android x86/x86_64: fixed a crash drawing text on some PC emulators,
+  whose memory allocator hands out less-aligned memory than the
+  compiler assumed (`-fnew-alignment=8` for those ABIs).
+- Using a C++ object after it has been destroyed, or releasing a
+  reference to it twice, is now caught in release builds too: it
+  reports a fatal error naming the reference type, instead of crashing
+  somewhere unrelated.
+- The party window lists each client as their account: the account's
+  name capsule for accounts the host can vouch for (its own and clients
+  that joined with v2 auth), plain text otherwise. Capsule entries are
+  buttons, so controller selection highlights them.
+- Global profile icons are back in player names shown in game text
+  (join messages, score names, etc.), cloud profiles included. Names
+  from clients that joined without v2 auth get no icons, since nothing
+  about them is verified.
+- Player names with nothing visible in them (only zero-width or
+  direction-mark characters and the like) now fall back to a default
+  name, and profile editors refuse to save them. See
+  `bacommon.text.has_visible_chars()`.
+- New `allow_favorites` server config option (default true); hosts with
+  it off tell clients not to offer 'Add to Favorites' for them. Our
+  cloud-hosted public and private games turn it off, since their
+  addresses change with every launch. (This replaces a check on the
+  party name.)
+- Doc-ui: a window-closing `Local` action can now close back to a named
+  earlier page several windows down (`Local.close_to`; build it with
+  `DocUIRoute.close_to()`), handing values back to it as `return_sets`
+  does. The profile editor's delete and upgrade pages now open in
+  windows of their own and use it. The doc-ui test pages have a 'Drill
+  Down' example.
+- `bauiv1.buttonwidget()`'s `better_bg_fit` arg (and `PopupMenu`'s) is now
+  `clean_layout`, matching container and scroll widgets (the old name still
+  works with a deprecation warning until api 9 support ends; see
+  CHANGELOG_API_VERSIONS.md). Every doc-ui button now uses it, so its bounds
+  are its art: window back/close buttons, number-row and color-row buttons and
+  popup-text OK buttons look the same as before, but number and color buttons
+  now line up with the right edge of other control rows. Small and
+  back-small clean-layout buttons place a centered label slightly off
+  their art's true center, where it reads as centered on that art; and
+  legacy (non-clean-layout) small and back-small buttons now place one
+  exactly where clean-layout ones do relative to their art, so they look
+  the same at any size.
+- Text placement no longer relies on fudge factors. Glyph metrics now
+  say where each glyph's ink really is (measured from the font atlases
+  and baked into the glyph data; the big font and custom glyphs are now
+  data too, instead of being computed at startup from hand-tuned
+  tweaks), and one named baseline height puts capitals exactly mid-row.
+  Built-in-font text used to draw about half a unit right of center and
+  a third of a unit high; big-font characters are now each centered on
+  their advance and the row; custom glyphs are each centered in their
+  advance (and button-style symbols such as arrows and controller
+  buttons on the row too); OS-drawn text is unchanged; the text caret
+  now centers on the row and sits on the character boundary.
+- Profile icons, flags and account/platform logos each gain a
+  full-size `_FULL` twin character (`SpecialChar.FEDORA_FULL` and so
+  on; see `SpecialChar.full_size`) for showing framed or as a button
+  label. The long-standing characters stay the small raised forms
+  shown before names; they're now derived from their twins.
+- Custom-glyph atlas pages are set per glyph rather than by codepoint,
+  so related characters can sit together whatever sheet their art is
+  on.
+- Doc-ui pages can open popup windows (`bacommon.docui.v2.Popup`, and
+  the typed `PopupRoute`): a page shown over the current one without
+  leaving it, which can refresh, replace, browse from or close its
+  parent as it goes. Clients from build 23073 show them. Popups have no
+  title or close button unless asked for (`show_title` /
+  `show_close_button`); a press outside one, or back, closes it. There's
+  no fixed largest popup size (`POPUP_MAX_SIZE` is gone): clients shrink
+  a popup that wouldn't fit their screen and its page scrolls, so a tall
+  menu shows whole at a large ui-scale. Popups always keep 100 units in
+  from the screen's edges, so they're wholly on screen and there's
+  always somewhere outside one to press to dismiss it.
+- Big-font text widgets now honor `max_height` (it used to trip an
+  assertion in debug builds), and `babase.get_string_width()` can measure
+  big-font text. Doc-ui text decorations can draw with the big font
+  (`bacommon.docui.v2.Text.big`).
+- The doc-ui test pages have a 'Glyphs' page showing every custom glyph,
+  big-font character and some ordinary and OS-rendered ones against
+  their measured bounds and anchor points.
+- Host-ui buttons (`baclassic.HostUIButton`) now take a `browse` (made
+  with a route's `browse()`, as for a page's own links), so they can set
+  their page's state and their window's full look: layout, scroll edge
+  style, background and close-button colors. Clients before build 23075
+  use only its request, state and layout. Its `route` and `layout`
+  fields (new in 1.8.4) are gone: pass
+  `browse=MyRoute().browse(layout=...)`.
+- Classic hosts now serve a page for each party member
+  (`baclassic.HostUIClientPage`: account, ping, players, kick) and each
+  player (`baclassic.HostUIPlayerPage`: look, this game's stats, party
+  member, kick). Pressing a name in the party list opens its member's
+  page (hosts choose it with `HostUISubsystem.set_client_page()`); stats
+  rows open player pages. Kicks from these pages go through the kick
+  vote (or, for admins and the host, a confirmation), which names the
+  other players on the same device a kick would also remove. The kick
+  page now opens in a small window. A member's verified account can be
+  pressed to open an about-the-account page from the master server
+  (`classicaccount` doc-ui domain; a placeholder for now), via the host
+  local-action `ShowAccount`; host pages may use only that safe family
+  of local-actions (`ClassicHostLocalAction`).
+- Tapping a chat message in the party window offers its sender's party
+  member page as well as copying it, on hosts that serve one
+  (`bascenev1.get_chat_message_senders()`).
+- Hosts now name chat senders by their player's name if they have
+  exactly one in the game, else by their party-list name, instead of
+  joining several players' names with '/' (cut off at 25 bytes).
+- Where kicking leads is now decided in one public place,
+  `HostUISubsystem.set_kick_page()`, asked with a `baclassic.HostUIKickRequest`
+  (who would be kicked, who is asking, which player they picked) for party
+  member pages, player pages and older clients' party lists alike. The
+  standard kick vote is just its default getter
+  (`HostUIKickVotes.get_kick_page()`), with no special handling elsewhere,
+  so a host's own kick page now applies to admins and during votes too.
+  `set_kick_route()`/`get_kick_route()` (new in 1.8.4) are gone; use
+  `set_kick_page()`/`get_kick_page()`. Turning kick voting off no longer
+  stops admins and the host kicking from old clients' party lists.
+  (Host-side api only: clients of every build behave as before.)
+- The built-in host pages (stats, party member, player, kick vote) are
+  now made the way a modder's would be, so any of them can be swapped
+  out, or its module copied as a starting point (each module's
+  docstring says how). Links between pages go through public hooks:
+  `HostUISubsystem.get_client_page()`,
+  `HostUISubsystem.player_page.get_browse()` (which can now return None
+  for no player links), and `get_kick_page()`. The building
+  blocks they draw players with are public too:
+  `baclassic.host_ui_text()`, `host_ui_player_icon()` and
+  `host_ui_player_name()`, along with
+  `SessionPlayer.get_icon_depiction_json()`,
+  `get_name_depiction_json()` and `get_name_number()`.
+  `HostUIClientPage.get_player_route()` and
+  `HostUIPlayerPage.get_client_route()` (new in 1.8.4) are gone; links
+  follow the host's page hooks instead.
+- Names always draw as name depictions in the party list and host
+  pages, with a plain one made for anyone lacking their own (an
+  unverified client, a bot), rather than as a depiction sometimes and
+  plain text or a button other times; `host_ui_player_name()` now
+  always returns a depiction.
+- Hosts now strip icon characters (the private-use glyphs that mark
+  accounts and global profiles) from every client's chat text, verified
+  or not, so a message can't pass for someone else's. Who sent it is
+  still shown as before. (`Utils::StripIconChars()` in C++ now does
+  this and `PlayerSpec::WithoutIcons()`.)
+- Clients too old for host-ui kick votes (before build 23067) that try
+  to kick someone now get a message saying kick votes need version
+  1.8.4 or newer, instead of nothing happening.
+- Repeated party-list names are numbered ("iPhone", "iPhone 2", ...) in
+  the party window and host pages
+  (`bascenev1.get_party_member_names()`).
+- Name depictions can show a name as in game: `max_chars` shortens its
+  text ("A Rather L...") and `number` numbers it ("efro 2"), keeping
+  any capsule or icon look; clients that predate them show the full
+  name. Host pages now show players' names this way, and the game's own
+  short names shorten with the same code
+  (`bacommon.depiction.IN_GAME_NAME_MAX_CHARS`).
+- Depictions can now be color-multiplied: everything a depiction draws
+  (and its suffix and loading standins) is multiplied by the host's
+  `color_multiply`, replacing nothing, so the result is predictable for
+  any kind. Masked art such as character icons' frames now follows both
+  it and brightness (so frames flash with their button too), via a new
+  multiplier on what a mask adds (`SimpleComponent::SetMaskAddMult`;
+  other masked drawing looks as before). Doc-ui `Depiction` decorations
+  take it as rgba (its alpha is opacity), and image/button widgets as
+  `depiction_color_multiply` (rgb).
+- Scene protocol 57 exists but is opt-in: hosts stay on 56 (what 1.8
+  shipped with) unless set higher with the `SceneV1 Host Protocol`
+  config value or a server's `protocol_version`, which shuts out older
+  clients. Under 57, `depictiondisplay` nodes gain `color_multiply`. Node
+  attrs can now require a minimum host protocol: setting, connecting or
+  animating one on an older host raises an error saying so, and
+  late-joiner dumps leave them out.
+- Also under 57, prop nodes (and bombs) gain `opacity` (0-1): below 1
+  they draw blended, their texture's alpha included, with reflections,
+  lighting and shadows fading along. Lit, reflective objects can now
+  draw transparent, and transparent objects with premultiplied textures
+  now fade their lighting, reflections and vignette with them instead
+  of keeping them at full strength (which also fixes over-bright
+  fading meshes).
+
+### 1.8.4 (build 23068, api 9, 2026-10-20)
+- If audio can't be started at all, the game now runs without sound
+  (with a red notice saying so) instead of exiting with a fatal error.
+- A stuck audio thread no longer brings the app down: position updates
+  are coalesced and new sound plays are dropped while it is backed up.
+- Stuck-thread diagnostics: thread-backlog and slow-suspend errors (and
+  the fatal backlog error) now say what the thread is running and for
+  how long, including which OS audio call the audio thread is in.
+- Android: a text texture the OS fails to render (out of memory, etc.)
+  now draws blank with a warning instead of crashing.
+- Android: launch no longer reads a header for every bundled asset in
+  the apk up front (one random disk read each), which was causing
+  launch ANRs on devices with slow storage. Each one is now read when
+  its asset is first loaded.
+- Android: the classic feature set is no longer imported on the main
+  thread at launch (by a startup handler racing the logic thread),
+  which was causing launch ANRs on slow devices.
+- Joining a game whose host never answers the pre-join requirements
+  probe now fails cleanly instead of attempting an unprepped connect
+  (which a current host refuses with a confusing error). The probe
+  also retries longer, and join failures now log what happened
+  (attempts, socket errors, timeouts). Failures caused by the user's
+  network or a missing host log to `ba.user` (now available to C++
+  as `LogName::kBaUser`) so they don't trigger cloud log reports;
+  anomalies stay on `ba.net`.
+- Hosts can now give connected clients buttons in their in-game menu
+  and party window '...' menu that open doc-ui pages the host serves
+  over the game connection, post a timed party notice below the party
+  icon, and flash the party icon and '...' button
+  (`app.classic.host_ui`; `baclassic.HostUIButton` and
+  `baclassic.HostUIHandler`). Clients refuse host content outside the
+  host's asset packages, drop client-effects and local-actions not
+  allowed from untrusted sources, and cap what a host can declare;
+  hosts rate-limit clients' page requests. Needs build 23067+ at both
+  ends; no scene-protocol change.
+- Classic hosts serve a Stats page by default (players, this game's
+  score/kills/deaths, ping, and verified account), customizable by
+  subclassing `baclassic.HostUIStatsPage`.
+- Kick voting is now a graphical, Python-side system
+  (`baclassic.HostUIKickVotes` at `app.classic.host_ui.kick_votes`)
+  with the same rules as before: choosing Kick on a party member opens
+  the host's kick page, voters get a 'Kick X?' notice with flashing
+  icons and vote Yes/No on a page with a live countdown. Every rule
+  and string is an overridable method; hosts can point kicking at a
+  page of their own (`HostUISubsystem.set_kick_route()`). The old C++
+  chat-based voting ('1'/'2' in chat) is gone; clients older than
+  23067 can no longer start or join kick votes.
+  `bs.set_admins()` and `bs.set_enable_default_kick_voting()` (and
+  the server config's `enable_default_kick_voting`) still work.
+- Doc-ui rows and sections gain `title_wrap`/`subtitle_wrap`/
+  `footnote_wrap` (False keeps text on one line, shrunk to fit) and
+  rows gain `spacing_subtitle`. The time-varying-text wrapping warning
+  now fires once per field instead of on every refresh.
+- Doc-ui windows now show an error page when a page fails to lay out
+  or build, instead of spinning forever or half-building.
+- `HostUISubsystem.post_notice()` and `HostUIButton` labels accept
+  `babase.LangStr`.
+
+### 1.8.3 (build 23065, api 9, 2026-10-17)
+- New mesh-viewer depiction (`bacommon.depiction.MeshViewerDepiction`):
+  a few meshes drawn live in a doc-ui viewer pane, auto-framed and
+  turning (or posed, or through a hand-placed camera), with per-mesh
+  color, blending, cube-map reflections and tinting. `.bob` meshes now
+  carry their bounds.
+- Doc-ui viewer panes can be shown as overlays (`ViewerStyle.OVERLAY`):
+  no frame or backing, a mesh viewer compositing straight over the
+  window.
+- Doc-ui scroll areas fade content out at their edges instead of
+  cutting it off (and the classic windows using fade images now use
+  the same native fades).
+- New doc-ui window layouts: `WIDE_TALL`, `WIDE_TALLER` and
+  `VIEWER_NARROW`. `WindowLayout.minimum_build_number` says which
+  client build first knows each one.
+- Fixed live viewer panes sometimes going blank when switching between
+  character and mesh viewers, and a broken viewer now shows a small '?'
+  instead of freezing drawing.
+- iPad: window controls now auto-hide, and Quit closes the window
+  ('Close Game').
+- Repeat join requests for a host already being joined are ignored, and
+  'Connecting...' shows immediately.
+- Changing the app language now tells the cloud, so server-provided text
+  follows it.
+- Android: the game's music no longer yields to other apps' music.
+- Characters: the minimum spaz-def eye scale is now 0.1 (was 0.5), and
+  attachment curl of 1.0 is now a half turn per joint (was 90 degrees).
+- Upgraded ANGLE on Apple platforms.
+
+### 1.8.2 (build 23063, api 9, 2026-10-15)
+- Fixed joining a server that uses a texture name the game no longer
+  has (common on modded servers) dropping the player back to the main
+  menu; such textures now draw as plain white, as they did before 1.8.1.
+- On Android devices where the audio system quietly falls back to its
+  older OpenSL ES backend (seen on Fire TV), the game's own music no
+  longer gets mistaken for another app's and stops a few seconds after
+  launch.
+- Anisotropic texture filtering now applies to all textures at High and
+  Higher graphics quality.
+- Fewer spurious texture-role warnings: icons in screen messages from
+  remote hosts and replays no longer trigger them, and release builds
+  no longer attach a native stack trace to them.
+- Fixed the purchase/reward sounds the server asks for (ding, cash
+  register, gun cocking) failing to play since 1.8.1.
+- BG Dynamics cleanup; momentary hitches no longer reduce character and
+  debris detail. That now takes sustained background-physics overload,
+  and the overload warning reports how long steps wait for the
+  background thread.
+- The Flatpak now runs natively on Wayland, falling back to X11 only
+  where Wayland isn't available (it previously always used X11).
+
+### 1.8.1 (build 23061, api 9, 2026-10-14)
+- Players whose legacy profiles haven't moved to cloud profiles yet now
+  get their legacy profiles in the lobby (locally and when joining
+  servers) instead of only a random character. Profiles also now move
+  to the cloud on first sign-in rather than when the inventory is
+  first opened.
+- Fixed a crash (stack overflow in the physics engine) in games with
+  very large numbers of bodies and joints.
+
+### 1.8.0 (build 23058, api 9, 2026-10-13)
+- Reworked what happens when more sounds want to play than the game has
+  audio channels for (32). Previously the newest sound was simply
+  dropped, which in busy games (lots of bombs, epic mode) lost
+  explosions, footsteps and sometimes the score-screen music. Now:
+  - Every sound belongs to a 'play group', by default named for the
+    sound less any trailing number (so `explosion01` through
+    `explosion05` share one). Only a few sounds of a group play at once;
+    a new one cuts off the group's oldest.
+  - Sounds have priorities. With every channel busy, a new sound cuts
+    off the oldest playing sound of the lowest priority at or below its
+    own. Music and ui sounds outrank anything content can ask for.
+  - Looping sounds (bomb fuses and the like) are never cut off; one that
+    can't get a channel waits for one as before.
+  - The standard sounds have priorities set: music highest, then the
+    announcer and event stingers, with impacts, skids and swishes below
+    normal and footsteps and falling debris lowest.
+- `bascenev1.Sound.play()` gained `play_group`, `play_group_cap` and
+  `priority` arguments (see the new `bascenev1.SoundPriority`), and
+  `sound` nodes gained matching `play_group`, `play_group_cap` and
+  `priority` attrs. Sound assets can set a play group and priority of
+  their own in their workspace settings.
+- Fixed a pale line around the cutout of masked images, most visible on the
+  character viewer's frame. Frame masks (the `mask_texture` of images and
+  buttons) now use a new `premultiplied_data` texture role, where the asset
+  pipeline scales the mask's channels by its alpha before filtering; a mask
+  with the plain `data` role in that slot now logs the one-time role warning.
+- Hosts no longer send clients bursts of sound plays that would only cut
+  each other off on arrival.
+- Scene protocol is now 54 (for the above).
+- Fixed characters sometimes getting their pelvis stuck in the ground
+  after falling while knocked out or frozen, and characters getting flung
+  sideways as they got back up from a knockout. Scene protocol is now 55
+  (for these physics changes).
+- Fixed knocked-out characters sliding along the ground too easily. Scene
+  protocol is now 56 (for this physics change).
+- Fixed game music on Android cutting out for a few seconds shortly after
+  launch on builds with ads (loading a video ad was mistaken for another
+  app's music). Another app's music now has to play for a second and a
+  half before game music gives way to it.
+- Character limbs, hair and bomb fuses are now simulated against the
+  poses their bodies are drawn at instead of the previous step's, which
+  removes a one-frame jump in the arms when a character starts or stops
+  a fast turn. Nodes get a new `PostDynamicsStep()` call for this
+  (engine-side). Debug drawing (F10) now shows background-simulated limbs
+  exactly where they are simulated.
+- Fixed background dynamics (debris, smoke, character limbs) wrongly
+  concluding it was overloaded at low frame rates in light scenes such as
+  menus, which made it skip limb simulation and run in slow motion for no
+  reason. Its overload warning now also reports how many steps arrived at
+  once.
+- Windows packages now include the Visual C++ runtime dlls (`msvcp140.dll`,
+  `vcruntime140.dll`, `vcruntime140_1.dll`) next to the exe, taken from the
+  toolset that compiled it, in place of the redist installer. Builds no
+  longer depend on whichever runtime version is installed on the machine;
+  an older installed one could crash the game at launch.
+- Retuned character physics to feel closer to 1.7 after the limbs rework:
+  less bouncy, steadier landings and less speed lost to bumps, and
+  knocked-out characters slide instead of sticking to the floor (thanks
+  TheMikirog!).
+- Added an MSAA option to graphics settings on desktop builds: Auto, Off,
+  or any sample count the graphics hardware supports. Auto behaves as
+  before (4x on Apple Silicon Macs, off elsewhere). Changes apply
+  immediately. Stored as the `MSAA` config value.
+- Reworked how character arms and legs stretch to stay connected: each
+  segment keeps its far end in place and reaches its elbow or knee end
+  to meet its neighbour, so limbs join cleanly at any pose. A limb whose
+  elbow or knee breaks in a shatter stops stretching; the rest keep
+  going.
+- Fixed sounds missing from some server messages (purchases, rewards,
+  league promotions and the like).
+- Texture-role mismatch warnings are no longer logged for content coming
+  from a remote host or a replay; they are meant for whoever authored it.
+- Android: the 'gl view aspect differs from window aspect' warning no
+  longer fires at launch while the system bars are still hiding; it now
+  only reports a mismatch that persists, with more detail.
+- `BA_NO_UDP=1` runs no longer log a spurious 'DoPoll called with neither
+  sd4 or sd6 set' error.
+- Fixed co-op high scores not being accepted from Android builds.
+- Fixed game music never playing on some Android devices (Android 8.1,
+  and devices whose audio output runs on OpenSL ES). The game's own sound
+  was being mistaken for another app's music, which game music politely
+  yields to. Yielding now needs Android 9+ and is skipped on OpenSL.
+- Trimmed long quiet tails from the explosion, impact, punch, drum-roll
+  and cymbal sounds (one explosion ran over 10 seconds) so busy fights,
+  especially in Epic mode, are less likely to run out of audio sources
+  and drop sounds. The dropped-sound warning now names the sound and
+  counts how many were dropped.
+- Fixed an error when enabling a public party.
+- Fixed a crash on Windows (an access violation in `libGLESv2.dll`,
+  anywhere from seconds to half an hour into a run, on NVIDIA and Intel
+  graphics alike). It was a bug in ANGLE's Direct3D 11 backend: its
+  input-layout cache hashed a key struct that included uninitialized
+  padding bytes, so the cache could hand back an entry it had already
+  destroyed. Our Windows ANGLE build now carries a patch for it.
+- Fixed OpenGL errors at launch on Windows from the builtin black cube map,
+  whose compressed form was smaller than Direct3D 11 allows.
+- Fixed an Android crash when the text-editing dialog was dismissed after
+  the app had been sent to the background.
+- Hosting is more robust against misbehaving user mods: a player-join
+  request whose Python handling raises or returns nothing now counts as a
+  refusal instead of leaving a half-added player behind, and lobby choosers
+  built by older mods no longer fail every join.
+- Error reports now count any Python present in the mods directory as
+  'modded' (previously only commands run, workspaces or replaced app
+  scripts did, which missed plugins).
+- Fixed the game failing at launch ('Failed to load bundled builtin
+  asset-packages') on Android devices whose graphics hardware lacks ASTC
+  texture support (some older phones, x86 devices and emulators). Store
+  builds bundle most asset-packages in ASTC form only; only the builtin
+  package is required at launch now, and such devices download the rest in
+  a form they can use on first run. That fatal error also now says what
+  went wrong.
+- Fixed all Android builds being treated as having modified scripts, which
+  mislabeled their error reports.
+- In team games a player's cloud character, its icon and the lobby's name
+  and icon displays now keep the team's color clearly dominant: the
+  character's other tint colors are toned toward it ('team coloring'), and
+  icons take the team color as the character itself does. Spaz and
+  depictiondisplay nodes gain a `team_coloring` attr, and any depiction can
+  carry a `color_override` and `team_coloring` of its own. Scene protocol 53.
+- Asset-package textures now carry the role they were authored with, and the
+  engine checks it where a texture is used: a `data` texture (a mask or tint,
+  whose channels are independent values) drawn as a picture, or a picture
+  bound as a colorize/mask texture, logs a one-time warning naming the
+  texture. Masks built with the `data` role are no longer premultiplied by
+  their alpha; the masked image shader applies mask alpha itself for those.
+  Textures that did not come from an asset package are not checked.
+- Doc-ui pages (the settings pages, inbox, etc.) open faster, most noticeably
+  on slower devices: asset-packages already resolved this run are no longer
+  resolved again for every page shown. A page or asset resolve that takes
+  over a second for purely local reasons (nothing fetched from the network)
+  now logs a warning saying where the time went.
+- Fixed keyboard/controller selection getting stuck on doc-ui pages with
+  nothing selectable on them (an empty inbox, say): such a page now gets a
+  subtle Ok button at its end that closes the window.
+- The `BA_DATA_DIR` environment variable now does what the `--data-dir`
+  arg does (the arg wins if both are given), for launchers that can set an
+  environment but not pass args. The Flatpak uses it, so the game no longer
+  needs a wrapper script to start from its data dir.
+- Under Flatpak the default config dir is now the app's own data dir
+  (`~/.var/app/<app-id>/.ballisticakit`) instead of a `--persist` mount
+  over `~/.ballisticakit`. It is the same folder on disk, so nothing moves,
+  but its path is now valid outside the sandbox too, which fixes 'Show Mods
+  Folder' doing nothing.
+- Touchscreen players on Android and iPhone now get haptic feedback from the
+  device itself for the same events controllers rumble for (Android 10 and
+  newer on devices with a vibrator; iPhones but not iPads). An 'Enable Haptics'
+  checkbox on the touchscreen settings page turns it off; it is dimmed where
+  the device can't do it.
+- Android graphics settings gained a 'Thermal Throttling' checkbox (on by
+  default) controlling whether the game drops to 60hz when the device gets
+  too hot. The notice shown when that happens now points there.
+- The economy and player-profile strings moved out of the ui-chrome
+  asset package into a new `baclassicuiassets` package, and 'global
+  profile' and profile 'icon' now read the same way everywhere in every
+  language (built on new shared translation terms).
+- Fixed bots (and other non-cloud characters) drawing with their character
+  definition's highlight instead of their own (e.g. Impact Bot Pro's red
+  hair showing up green). Only cloud-profile looks use character
+  definitions now; everything else uses the classic appearance path.
+- Spaz nodes gained `use_spaz_def_color` and `use_spaz_def_highlight`
+  (default False): when set, a spaz wearing a `bascenev1.SpazDef` draws the
+  definition's own color/highlight instead of the `color`/`highlight`
+  attrs. The `highlight` attr is now honored for definition-form spazzes,
+  and the `color`/`highlight` attrs read back as set. Scene protocol 49.
+- Prop and bomb nodes gained `stickiness` (a float from 0.01 to 10.0, default
+  1.0), which scales how strongly a `sticky` node sticks to things. Scene
+  protocol 51.
+- Added a `legacy_spaz_physics` server config option (default false) which
+  gives spazzes the pre-1.8 physics (limbs and punch simulated in the main
+  sim), for servers whose players miss the 'bomb-jump' trick. Expect server
+  bandwidth to double or triple with it on. Scripts can do the same by
+  setting `babase.app.classic.legacy_spaz_physics` to True; activities
+  started while it is set are affected. An activity can also ask for it
+  itself with `legacy_spaz_limbs = True`, which now brings back the old
+  punch placement along with the old limbs (the tutorial does this).
+- Spaz nodes gained `boxing_gloves_mesh`, `boxing_gloves_color_texture`,
+  `boxing_gloves_color` (a multiply tint, default white) and
+  `boxing_gloves_scale` (default 1.0) for customizing how boxing gloves
+  look. Leaving the mesh or texture unset gives the stock gloves. The mesh is
+  the right-hand glove (the left is mirrored), and scale is visual only;
+  punch reach is unchanged.
+- `bascenev1lib.actor.image.Image.Attach` now covers all nine attach points
+  the image node supports (added `TOP_RIGHT`, `CENTER_LEFT`, `CENTER_RIGHT`,
+  `BOTTOM_LEFT` and `BOTTOM_RIGHT`), and `bascenev1lib.actor.text.Text.VAlign`
+  gained `TOP` and `BOTTOM`.
+- Fixed a spaz sharing a `bascenev1.SpazDef` with another sometimes keeping
+  the stand-in look (gray hair, default eyes) after the definition's media
+  finished loading.
+- Shield nodes gained `health_bar_display`, a `bascenev1.HealthBarDisplay`
+  value (`DEFAULT`, `AFTER_DAMAGE`, `ALWAYS`, `NEVER`) controlling when
+  their health bar shows; `DEFAULT` defers to the existing
+  `always_show_health_bar`, which keeps working. Based on a community PR
+  (#966) by anasdhaoidi.
+- `bauiv1.textwidget()` gained `on_apply_call`, which runs (with the new
+  text) whenever an edit is applied: a string-edit dialog closing with a value,
+  inline editing ending via return or focus leaving the widget, or the clear
+  button. Not per character, and only when the text actually changed.
+- `bauiv1.textwidget()`'s `on_return_press_call` / `invoke_return_press` args
+  are now `on_submit_call` / `invoke_submit` (the old names still work with a
+  deprecation warning until api 9 support ends; see CHANGELOG_API_VERSIONS.md).
+- Android: fixed the game staying at 60hz on devices where switching to
+  the display's fastest mode is a non-seamless mode change (many
+  ColorOS/MediaTek phones, e.g. Realme). The frame-rate vote now derives
+  the display's peak rate from all supported modes at the current
+  resolution instead of only the seamlessly-switchable ones, and also
+  requests the display mode at the window level, which some OEM display
+  policies honor where a plain surface frame-rate vote is ignored.
+- Android: the thermal frame-rate back-off now waits for the OS to report
+  severe throttling for a sustained 10 seconds before dropping to 60hz
+  (some devices report it spuriously right at launch), and when it does
+  drop on a faster-than-60hz display it now shows a one-time screen
+  message explaining why.
+- Fully implemented asset packages (more on this soon)
+- The asset-package wrapper modules bundled with the engine are now all
+  private: `babase.builtinassets`, `bascenev1.builtinassets`, and
+  `bauiv1.builtinassets` are now `_builtinassets`, and
+  `bascenev1.classicassets` / `bauiv1.classicassets` are now
+  `_classicassets` (joining the already-private `_commonassets`). Mods can
+  bundle their own generated wrapper modules for whatever packages they
+  use, so there is no reason for ours to be public API we would then have
+  to keep stable.
+- App-config committing (dirty-tracking, debounced disk writes, and
+  suspend/shutdown flushes) now lives fully in `babase` instead of routing
+  through the `plus` feature-set; the engine can now persist its config with
+  plus absent. Additionally, if a non-json-friendly value winds up stored in
+  the app config (generally a mod bug), config writes now drop exactly the
+  offending entries (with an error naming their paths) instead of failing
+  forever — so one bad mod value no longer breaks config persistence for
+  everything else.
+- Removed `baclassic.ClassicAppSubsystem.json_prep()`. It was a Python-2-era
+  sanitizer (unicode wrangling, tuple conversion) that no longer served a
+  purpose; `json.dumps` handles tuples natively, the app-config salvage path
+  now prunes bad entries instead, and nothing lossily coerces data anymore.
+- Renamed the asset-package wrapper leaf types from `TextureVerifiedSpec`,
+  `SoundVerifiedSpec`, etc. to `TextureHandle`, `SoundHandle`, `MeshHandle`,
+  and `CollisionMeshHandle` (in both `bauiv1` and `bascenev1`). Regenerate
+  any asset-package wrapper modules you maintain to pick up the new names;
+  old wrappers keep *running* fine (they only reference these types in
+  type-checking annotations) but will want regenerating for type-checkers.
+- Asset-load calls such as `bascenev1.gettexture()`, `bauiv1.getsound()`, etc.
+  now raise a `ValueError` if passed a qualified asset-package path
+  (`'<apverid>:<path>'`). Asset-package assets should always be accessed
+  through the package's generated Python wrapper module rather than by raw
+  path string; wrapper modules stay valid across engine/pipeline changes
+  (regenerate the wrapper if it is outdated) while raw paths are an internal
+  detail that may change without notice.
+- Upgraded to Python 3.14. This gives us a few nice useful bits such as zstd
+  compression to help speed up online stuff and also means we can get rid of all
+  the annoying `from __future__ import annotations` lines. Woohoo!
+- Fixed a 'z.dll missing' error on Windows builds (the refreshed ANGLE
+  graphics libs had picked up an external zlib dll dependency; zlib is now
+  linked statically into them).
+- Windows builds are now made with Visual Studio 2026 (platform toolset v145).
+  The bundled redist installers have been updated to match; if you get errors
+  running an updated build, install the bundled redist libs and try again.
+- Upgraded from SDL2 to SDL3.
+- Finally got rid of the weird square textures containing non-square contents
+  split into two pieces. This was a long-obsolete artifact of targeting pvrtc
+  texture compression which was limited to square dimensions.
+- Added hardware cursor support on all platforms; should eliminate any sense of
+  cursor lag.
+- Upgraded Windows builds from VS2022 to VS2026.
+- Added password option to game hosting.
+- Button and image widgets can now be rotated (thanks vishal332008!)
+- Terrain nodes now have `position` and `rotate` attrs, so a terrain can be
+  placed and oriented instead of being stuck wherever its mesh was authored.
+  Rendering, collision, and bg-dynamics (debris/smoke/shadows) all follow.
+  Note that this bumps the scene-v1 protocol to 41 (thanks vishal332008!)
+- Prop nodes now have a `rotate` attr — a `(w, x, y, z)` quaternion that can
+  be read (live body orientation) or written, including before the body
+  exists to set a custom starting orientation. Globals nodes gain a
+  `gravity` attr for per-scene gravity control (moon maps, wind, zero-g).
+  This bumps the scene-v1 protocol to 42 (thanks vishal332008!)
+- Fixed a wire-protocol regression from the prop `rotate` addition: bomb
+  nodes inherit prop's attrs, so the append shifted bomb's `fuse_length`
+  wire index and joining any pre-42 server got you kicked the moment a
+  fused bomb appeared (replays of older games were equally broken). Bomb's
+  table is restored to its historical layout (with `rotate` now after
+  `fuse_length`), and a golden test now pins every node type's attr indices
+  so table shifts get caught in CI. This bumps the scene-v1 protocol to 43.
+- Joining a server that runs an older version of the game now shows a
+  yellow screen-message warning that some newer characters may show up as
+  older ones there (groundwork for on-the-fly character downloads). This
+  bumps the scene-v1 protocol to 44.
+- New `bascenev1.Character`: a session-level character definition built
+  from an opaque json description and assigned to a spaz node's new
+  `character` attr. When set, the node draws, voices, and proportions
+  itself from the definition (falling back to a standard-spaz standin
+  until the definition's media is available locally), and the legacy
+  per-part mesh/texture/sound attrs, `style`, and `highlight` are ignored.
+  Definitions live and die with their references like materials do. All
+  builtin characters now spawn this way; mod-defined appearances without a
+  definition keep using the legacy explicit-media form. (Part of the
+  protocol-44 changes.)
+- Renamed the `BaStdAssets` asset package to `BaClassicAssets`; its client
+  wrapper modules are now `bauiv1.classicassets` / `bascenev1.classicassets`
+  (previously `stdassets`).
+- Punches now deal no damage to other Spaz characters shortly
+  before and after grabbing. This behavior replaces an old one where punches
+  were ignored if executed during a grab. This patches the punch grab infinite
+  exploit without impacting other game techiques like "bomb jumps"
+  (Thanks TheMikirog!)
+- Added an `allow_punch_grab` server config option (default false) which
+  disables the above punch-grab protection, for servers whose players
+  prefer the classic behavior. Modders can do the same by setting
+  `babase.app.classic.allow_punch_grab` to True; spazzes spawned while it
+  is set omit the protection.
+- The boot-time asset gate now offers an interactive browser sign-in when
+  required assets need an authenticated account and no sign-in is coming on
+  its own. Previously, an app bundling mods that pin restricted asset-package
+  versions (dev/test) could soft-lock before the main menu — the account UI
+  for signing in lives behind the asset gate. Now a dialog surfaces a
+  sign-in URL (with a button to open it) and the app proceeds automatically
+  once the sign-in completes in the browser. On headless servers the same
+  URL is logged at `ba.app` INFO, so a server operator hosting bundled
+  restricted assets can open it, sign in, and have the server continue.
+- The early-boot / asset-download / connect-time dialogs (progress lines,
+  the sign-in gate, and error messages) are now translated rather than
+  hard-coded English, sourced from the `babuiltinassets` package so they
+  are available before any real app-mode loads. (Adds a strings-only
+  `babase` asset-package wrapper type for this pre-featureset layer.)
+- Add `in_world` attribute to image node, as in text node (Thanks Dliwk!).
+- Game Controller Haptics!
+- The game now restricts the view area to reasonable aspect-ratios and draws
+  black outside of them. This gives us a clean goal of everything drawing
+  reasonably within the supported range; it should no longer be possible to see
+  broken drawing by sizing a window extremely wide or tall.
+- The cloud console now streams output straight from the app through a nearby
+  server node instead of being polled for it from the master server. Output
+  appears as it happens and commands run sooner, which should be an especially
+  noticeable difference the further you are from the US, where the old polling
+  round trips cost the most. The app also now asks your permission before
+  letting a console control it, and tells the console when it is quitting
+  instead of leaving it waiting.
+- Android text editing has been streamlined - you can send chat messages
+  directly from the keyboard instead of having to hit 'Done' and then 'Send',
+  etc.
+- Added a `bascenev1.Quat` quaternion class. This can be useful for wrangling
+  the new rotation value on the prop node. For example, to point a prop in
+  random heading (rotating around the up axis) you can do:
+  `"rotate": bs.Quat.from_angles(heading=random.uniform(0.0, 360.0))`
+- Added wrapping params for textures (clamp by default), and relaxed the
+  requirement that texture dimensions be a power-of-two. That requirement now
+  only applies to wrapped dimensions (where there are some subtle technical
+  benefits). In other cases they can be any size (though dimensions must be
+  divisible by 4).
+- Android builds should now properly respect camera cutouts and round corners.
+  Please holler if you see any UI elements being cut off at this point.
+- OS Text rendering (Asian languages, emoji, etc.) is now more efficient and
+  renders more cleanly in the background, meaning it should never cause frame
+  hitches. The credits window used to be a major offender here and should now
+  come up smoothly.
+- On Android, frame-rate should now be the native device frame-rate instead of
+  60 by default, and should respond to game-mode and thermal settings so it
+  drops to 60 if the device is getting hot or the user puts it into energy-saver
+  mode via game-overlays or whatnot.
+- The dev-console on-screen button can now be dragged around.
+- Improved caching and restore behavior on DocUI - re-opening the store should
+  generally now be instant after it has loaded once successfully/etc.
+- Finally added a slider widget! - `bauiv1.sliderwidget()`.
+- Assets for bauiv1 and bascenev2 are now fed in through Python - this means it
+  will be possible to replace them with custom assets using mods; no need to
+  hack system scripts.
+- Android builds now access their bundled Python files and assets directly from
+  their APK, which speeds up booting and eliminates the 'finishing
+  install..please wait' dialog at launch.
+- Finally resurrected my old debug-draw mode from many years ago. Press F10 or
+  use the new gameplay dev-console tab to toggle it.
+- Control guides at the start of games now properly show controls for the local
+  client; not for the host.
+- You can now click to place the cursor in direct-input text boxes.
+- Game music now automatically stops playing anytime external music is playing
+  on Android 8.1+ (and upcoming iOS) devices.
+- Private/LAN parties hosted from the game now verify joiners' accounts
+  when possible (so their cloud profiles come along) without requiring it:
+  joiners who are signed out or offline, or a host that is offline, still
+  connect just as before. Public parties still require sign-in.
+- `ba*.SpecialChar` values are now the characters themselves, so
+  `ba*.SpecialChar.BACK.value` can be used directly as text, and
+  `ba*.charstr()` is deprecated in favor of that (see
+  CHANGELOG_API_VERSIONS.md). The engine's own list of these characters is
+  now generated from `bacommon.text.SpecialChar` instead of being kept in
+  sync by hand.
+- Added three icons celebrating the game's 15th anniversary (a cake, a spaz
+  and a bomb), available as premium icons in the store. Thanks to Discontt,
+  vladdos and E328 for making them.
+- `SpecialChar` members have a `min_engine_build` property giving the first
+  engine build able to draw them, so servers can avoid offering a character
+  to a client that would show it as a blank.
+
+### 1.7.63 (build 22870, api 9, 2026-06-08)
+- Fixed mouse-wheel zooming in manual camera mode.
+- Now using `uv` instead of `pip`. So now you'll need to install `uv` before
+  working with the repo, but this makes things lots faster to work with.
+
+### 1.7.62 (build 22837, api 9, 2026-05-04)
+- Added initial support for signing in with a Discord account as a first-class
+  V2 login type, via Discord's Social SDK. Discord support is included in Mac,
+  Windows, and Linux test-builds for now, but will expand to Android and Mac App
+  Store builds soon. We can also start taking advantage of other features of the
+  Discord SDK such as rich presence or voice chat once any initial bugs are
+  ironed out. (Thanks Loup-Garou911XD for the proof-of-concept implementation!).
+- Regional server connections have been overhauled and now use websockets on
+  standard http/https ports. This should help reduce blocking and should
+  establish connections much faster. Please holler if you run into connectivity
+  problems as this is a significant code overhaul.
+- Added `tests/test_restapi` which can be useful as reference for the
+  ballistica.net REST api. Run `make test-restapi` to run all REST api tests
+  (you just need to supply an API Key).
+- Fixed Spaz being able to punch very shortly after executing a grab, but
+  before actually grabbing. This fixes the long standing punch grab infinite
+  exploit that allows for effortless kills on players. (Thanks TheMikirog!).
+- Added protocol 37 which allows spaz behavior_version to be set to 2 which
+  enables the above behavior. Default protocol version is still 33.
+- Spaz turbo-filter code has been moved from Spaz to PlayerSpaz and button press
+  logic has been cleaned up (Thanks vinnytherabbit!)
+- Added `BA_LOG_LEVELS` env var to override log levels at launch (e.g.
+  `BA_LOG_LEVELS='ba.net=DEBUG,ba.connectivity=DEBUG'`).
+- The engine's networking now honors the standard `HTTPS_PROXY`
+  environment variable, so the game works behind corporate /
+  sandboxed proxies without manual configuration.
+- Added `test_game_run` pcommand for automated game testing.
+- Players finally have all their unlocked characters accurately available when
+  connecting to servers with v2-auth enabled.
+- Servers with v2-auth enabled can now see verified classic_purchases for
+  connected clients (without v2-auth this will show up as None).
+- Workspace uploads are no longer are limited to 10mb (applies to web UI, REST,
+  and bacloud). Note that syncing workspaces to the client currently does not
+  support workspaces with such large files (that will mainly be for assets).
+- Added scale transition option for widget and wired up doc-ui to use that
+  instead of in-left transitions.
+- Very early logs should now be displayed consistently and with accurate timing
+  info (good for debugging bootstrapping/lifecycle issues).
+- The 'Use insecure connections' checkbox is now an always/auto/never popup with
+  'auto' being the default. In auto mode the app may opt to use insecure
+  connections in environments that are known to muck with or block secure ones.
+  Choose always or never if you don't want to give it that choice.
+- Added support for platforms to provide a 'network-available' state. This
+  allows us to skip trying to talk to cloud stuff when there's no network
+  connection or when we're in airplane mode or whatever which should save some
+  battery, and also it lets us reconnect *exactly* when the network comes back
+  online.
+
+
+### 1.7.61 (build 22772, api 9, 2026-03-16)
 - Lucky the Leprechaun, just in time for ol' St. Patty's day (Thanks SoK!)
 - OS-Font-Rendering now works on Windows, so all languages and emoji should
   render properly (Thanks Claude!).
@@ -94,9 +1008,9 @@
   from something like `a-0.bastdassets.260116` (YYMMDD).
 - Flatpak package name is now `net.froemling.bombsquad` instead of
   `net.froemling.BombSquad` along with improved package metadata.
-  Installing new flatpak builds alongside old flatpak builds will create 2 
+  Installing new flatpak builds alongside old flatpak builds will create 2
   seperate installs.
-- Added `flatpak-generate-flathub-manifest` make target that will generate 
+- Added `flatpak-generate-flathub-manifest` make target that will generate
   manifest for flathub in `build/flathub`
 - Updated Android audio stack to OpenALSoft 1.25.1 and oboe 1.10.0.
 - Updated Mac and Window audio stack to OpenALSoft 1.25.1.
@@ -117,7 +1031,7 @@
 - Added a null audio device to prevent crash when no audio device is available
 - Flatpak permissions adjusted to allow gamepads to be properly detected and the
   configuration directory to be created if it does not already exist.
-  
+
 ### 1.7.59 (build 22677, api 9, 2025-12-12)
 - Added a 'League President' button in the league-rank window. The back-end is
   still under construction, but it'll soon be possible to bid tickets to become
@@ -156,7 +1070,7 @@
 - On Android builds, mice and trackpads now function the same as on Desktop
   builds instead of behaving like touches. This means buttons will highlight on
   mouse-over, scrollbars can be dragged, etc.
-  
+
 
 ### 1.7.55 (build 22649, api 9, 2025-12-01)
 - The 'get-tokens' plus button now allows going back to whatever window one was
@@ -204,7 +1118,7 @@
   spinner appear/disappear immediately instead of fading.
 - Widget ids can now be any string; there are no longer restrictions on which
   characters can be used.
-  
+
 ### 1.7.53 (build 22597, api 9, 2025-10-25)
 - Fixes an issue where deleting player profiles would error.
 - App audio output should now update when the default sound device changes
@@ -390,7 +1304,7 @@
   possible, the app now starts bootstrapping network stuff earlier in the boot
   process so it can proceed in parallel with other bootstrappy stuff (see
   `babase._env._bootstrap_networking()`).
-  
+
 ### 1.7.46 (build 22472, api 9, 2025-08-05)
 - Resolves some networking issues from certain internet providers.
 - Working towards more consistent toolbar visibility more on small ui mode.
@@ -464,8 +1378,6 @@
   garbage collection due to reference loops, and it offers some tips and
   functionality to help track down and eliminate said loops. Check out the
   `GarbageCollectionSubsystem` documentation for more info.
-- Added `DiscordSubsystem` class which wraps the underlying `_babase` 
-  implementation of discord sdk
 - Added proper support for mouse-cancel events. This fixes an annoying issue
   where using home-bar nav gestures on Android to switch apps could lead to
   unintended button presses (namely on chest slots since that is near the home
@@ -578,7 +1490,7 @@
   shutdown. If you run into cases where the app consistently gets stuck when
   trying to exit or you see warnings about unexpected threads still running,
   please holler.
-  
+
 ### 1.7.41 (build 22382, api 9, 2025-05-25)
 - Fixed a few unsafe accesses of cJSON objects that could be exploited to crash
   servers by feeding them bad json data. If you ever come across CXX code
@@ -647,7 +1559,7 @@
   please let me know.
 - Added highlights to show players when they have unclaimed chests in their
   inbox or chests that can be opened.
-  
+
 ### 1.7.38 (build 22318, api 9, 2025-03-20)
 - Added animations for reducing chest wait times or gaining tickets or tokens
 - Made MainWindow auto-recreate smarter. If something such as text input or a
@@ -655,7 +1567,7 @@
   recreate once the suppression ends.
 - (build 22313) Fixed a possible client crash due to uninitialized memory when
   handling `BA_MESSAGE_HOST_INFO` data.
-  
+
 ### 1.7.37 (build 22304, api 9, 2025-03-10)
 - Bumping api version to 9. As you'll see below, there's some UI changes that
   will require a bit of work for any UI mods to adapt to. If your mods don't
@@ -898,7 +1810,7 @@
   see https://ballistica.net/whataretokens
 - Paid private hosting now uses tokens instead of tickets.
 - Wired up initial support for using asset-packages for bundled assets.
-- bacloud workspace commands are now a bit smarter; you can now do things like 
+- bacloud workspace commands are now a bit smarter; you can now do things like
   `bacloud workspace put .` or even just `bacloud workspace put` and it will
   work. Previously such cases required explicitly passing the workspace name
   as a second argument. Both `workspace get` and `workspace put` now also have
@@ -936,7 +1848,7 @@
   version and then upgrading to later builds of the same version containing
   incompatibilities with the older sys scripts. This should help with that
   problem.
-  
+
 ### 1.7.35 (build 21889, api 8, 2024-06-20)
 - Fixed an issue where the engine would block at exit on some version of Linux
   until Ctrl-D was pressed in the calling terminal.
@@ -986,7 +1898,7 @@
   two forms. Now it is possible to provide both.
 - Spaz classes now have a `default_hitpoints` which makes customizing that
   easier (Thanks rabbitboom!)
-- Added `docker-gui-release`, `docker-gui-debug`, `docker-server-release`, 
+- Added `docker-gui-release`, `docker-gui-debug`, `docker-server-release`,
   `docker-server-debug`, `docker-clean` and `docker-save` targets
   to Makefile.
 - Fixed an issue in Assault where being teleported back to base with a sticky
@@ -1011,7 +1923,7 @@
   when running builds after pulling small updates from git.
 - Added github workflow for making docker image and sphinx docs nightly
 - Added github workflow for making build release on tag creation
-  
+
 ### 1.7.34 (build 21823, api 8, 2024-04-26)
 - Bumped Python version from 3.11 to 3.12 for all builds and project tools. One
   of the things this means is that we can use `typing.override` instead of the
@@ -1068,7 +1980,7 @@
   default `.toml`. This can be handy when procedurally generating server
   configs. If no `--config` path is explicitly passed, it will look for
   `config.json` and `config.toml` in the same dir as the script in that order.
-  
+
 ### 1.7.33 (build 21795, api 8, 2024-03-24)
 - Stress test input-devices are now a bit smarter; they won't press any buttons
   while UIs are up (this could cause lots of chaos if it happened).

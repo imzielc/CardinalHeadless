@@ -2,386 +2,103 @@
 
 #include "ballistica/base/graphics/text/text_graphics.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <list>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "ballistica/base/assets/assets_server.h"
+#include "ballistica/base/base.h"
+#include "ballistica/base/generated/special_chars.h"
+#include "ballistica/base/graphics/text/font_big_and_extras_data.h"
+#include "ballistica/base/graphics/text/font_glyph_pages_data.h"
 #include "ballistica/base/graphics/text/font_page_map_data.h"
 #include "ballistica/core/core.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/core/platform/platform.h"
+#include "ballistica/shared/foundation/event_loop.h"
+#include "ballistica/shared/generic/native_stack_trace.h"
 #include "ballistica/shared/generic/utils.h"
 
 namespace ballistica::base {
 
-class TextGraphics::TextSpanBoundsCacheEntry : public Object {
- public:
-  std::string string;
-  Rect r;
-  float width{};
-  std::unordered_map<std::string,
-                     Object::Ref<TextSpanBoundsCacheEntry>>::iterator
-      map_iterator_;
-  std::list<Object::Ref<TextSpanBoundsCacheEntry>>::iterator list_iterator_;
-};
+// Boot-time OS-text warm-up is currently DISABLED: we can never
+// exhaustively pre-load every script that may appear in online content
+// (player names, chat, etc.), so lazy per-script font loads need to be
+// made non-hitching *structurally* — background measuring/prep, as the
+// credits window does — rather than papered over for a hand-picked set
+// that would leave the uncovered scripts getting less attention. A
+// short delay before such text first appears is fine; a frame hitch is
+// not. Also, players who never encounter a given script (likely a
+// substantial number for any specific one) shouldn't pay its load cost.
+// The machinery stays wired so a more *targeted* warm-up (emoji-only,
+// or driven by the user's own locale) can be enabled later if desired.
+constexpr bool kEnableOSTextWarmUp{false};
 
-TextGraphics::TextGraphics() {
-  // Init glyph values for our custom font pages.
-  for (int page = 0; page < kFontExtrasPages; page++) {
-    for (int x = 0; x < kFontExtrasColumns; x++) {
-      for (int y = 0; y < kFontExtrasRows; y++) {
-        int index = kFontExtrasColumns * kFontExtrasRows * page
-                    + y * kFontExtrasColumns + x;
-        Glyph& g(glyphs_extras_[index]);
-
-        float extra_advance = 0.0f;
-
-        g.pen_offset_x = 0.1f;
-        g.pen_offset_y = -0.2f;
-
-        g.x_size = 1.0f;
-        g.y_size = 1.0f;
-
-        // Euro symbol should be a bit smaller.
-        if (index == 0) {
-          g.x_size = 0.8f;
-          g.y_size = 0.8f;
-        }
-
-        // Move all arrows down a bit.
-        if (index > 0 && index < 5) {
-          g.pen_offset_y -= 0.1f;
-        }
-
-        // Bring Fast Forward & Rewind down and to the left a bit.
-        if (index == 13 || index == 15) {
-          g.pen_offset_y -= 0.055;
-          g.pen_offset_x -= 0.01;
-        }
-
-        // Shrink account logos and move them up a bit.
-        if (index == 32 || index == 33 || index == 38 || index == 40
-            || index == 48 || index == 49) {
-          g.pen_offset_y += 0.4f;
-          extra_advance += 0.08f;
-          g.x_size *= 0.55f;
-          g.y_size *= 0.55f;
-        }
-
-        // Same with the logo and most icons on sheets 3, 4, and 5.
-        if (index == 30 || (index >= 50 && index < 99)
-            || (index >= 100 && index < 125)) {
-          // A few are *extra* big.
-          if (index == 67 || index == 65 || index == 70 || index == 72
-              || index == 73 || index == 75 || index == 76 || index == 78
-              || index == 79 || index == 100 || index == 101 || index == 102
-              || index == 103) {
-            g.pen_offset_y += 0.31f;
-            if (index == 70) {
-              g.pen_offset_y -= 0.02f;
-            }
-            extra_advance += 0.04f;
-            g.x_size *= 0.75f;
-            g.y_size *= 0.75f;
-
-            // potato!
-            if (index == 101) {
-              g.x_size *= 1.2f;
-              g.y_size *= 1.2f;
-              extra_advance += 0.05f;
-              g.pen_offset_y -= 0.1f;
-            }
-            // palm tree
-            // if (index == 102) {
-            // g.x_size *= 1.2f;
-            // g.y_size *= 1.2f;
-            // extra_advance += 0.05f;
-            // g.pen_offset_y -= 0.1f;
-            // }
-            // boxing glove
-            if (index == 103) {
-              // g.x_size *= 1.1f;
-              // g.y_size *= 1.1f;
-              extra_advance += 0.08f;
-              // g.pen_offset_y -= 0.1f;
-            }
-          } else {
-            g.pen_offset_y += 0.4f;
-            extra_advance += 0.08f;
-            g.x_size *= 0.55f;
-            g.y_size *= 0.55f;
-          }
-        }
-        // Special handling of tokens icon.
-        if (index == 29) {
-          extra_advance += 0.12f;
-        }
-
-        // Special case for v2 logo.
-        if (index == 99) {
-          g.pen_offset_y += 0.25f;
-          extra_advance += 0.12f;
-          g.x_size *= 0.75f;
-          g.y_size *= 0.75f;
-        }
-        g.advance = g.x_size - 0.09f + extra_advance;
-
-        // Ticket overlay should be big and shouldn't advance us at all.
-        if (index == 41) {
-          g.x_size *= 1.1f;
-          g.y_size *= 1.1f;
-          g.pen_offset_x -= 0.3f;
-          g.pen_offset_y -= 0.1f;
-          g.advance = 0;
-        }
-
-        // Trophies should be big.
-        if (index >= 42 && index <= 47) {
-          float s = 1.5f;
-          g.x_size *= s;
-          g.y_size *= s;
-          g.pen_offset_x -= 0.07f;
-          g.pen_offset_y -= 0.2f;
-          g.advance *= s;
-        }
-
-        // Up/down arrows are a bit thinner.
-        if (index == 3 || index == 4) {
-          g.advance -= 0.3f;
-          g.pen_offset_x -= 0.15f;
-        }
-
-        g.tex_min_x = 0.2f * static_cast<float>(x);
-        g.tex_min_y = 0.2f * static_cast<float>(y + 1);
-        g.tex_max_x = 0.2f * static_cast<float>(x + 1);
-        g.tex_max_y = 0.2f * static_cast<float>(y);
-      }
-    }
+void TextGraphics::WarmUpOSText() {
+  if (!kEnableOSTextWarmUp) {
+    return;
   }
+  if (!g_buildconfig.enable_os_font_rendering()) {
+    return;
+  }
+  g_base->assets_server->event_loop()->PushCall([] {
+    millisecs_t start = g_core->AppTimeMillisecs();
+    // A measure call on text the engine has no glyphs for (CJK here)
+    // forces the backend's full one-time init (font-map build, font
+    // loads). Multiple scripts pull in a couple of fallback fonts
+    // while we're at it.
+    Rect r;
+    float width{};
+    g_core->platform->GetTextBoundsAndWidth(
+        "\xe6\x96\x87\xe5\xad\x97\xe3\x83\x86\xe3\x82\xb9"
+        "\xe3\x83\x88\xed\x95\x9c\xea\xb8\x80",
+        &r, &width);
+    g_core->logging->Log(LogName::kBaPerformance, LogLevel::kDebug, [start] {
+      return "os-text warm-up took "
+             + std::to_string(g_core->AppTimeMillisecs() - start) + "ms";
+    });
+  });
+}
 
-  // Init glyph values for our big font page (a 8x8 array).
-  {
-    float x_offs = 0.009f;
-    float y_offs = 0.0059f;
-    float scale_extra = -0.012f;
-    for (int x = 0; x < 8; x++) {
-      for (int y = 0; y < 8; y++) {
-        int c = y * 8 + x;
-        Glyph& g(glyphs_big_[c]);
-        g.pen_offset_x = 0.05f;
-        g.pen_offset_y = -0.215f;
-        float w = 0.41f;
-        float bot_offset = 0.0f;
-        float left_offset = 0.0f;
-        float right_offset = 0.0f;
-        float top_offset = 0.0f;
-        switch (c) {
-          case 0:  // NOLINT(bugprone-branch-clone)
-            w = 0.415f;
-            break;  // A
-          case 1:
-            w = 0.415f;
-            break;  // B
-          case 2:
-            w = 0.40f;
-            break;  // C
-          case 4:
-            w = 0.315f;
-            break;  // E
-          case 5:
-            w = 0.31f;
-            break;  // F
-          case 7:
-            w = 0.42f;
-            break;  // H
-          case 8:
-            w = 0.215f;
-            break;  // I
-          case 9:
-            w = 0.38f;
-            break;  // J
-          case 10:
-            w = 0.42f;
-            break;  // K
-          case 11:
-            w = 0.345f;
-            break;  // L
-          case 12:
-            w = 0.56f;
-            break;  // M
-          case 13:
-            w = 0.42f;
-            break;  // N
-          case 15:
-            w = 0.38f;
-            break;  // P
-          case 16:
-            bot_offset = 0.07f;
-            break;  // Q
-          case 18:  // NOLINT(bugprone-branch-clone)
-            w = 0.375f;
-            break;  // S
-          case 19:
-            w = 0.375f;
-            break;  // T
-          case 20:
-            w = 0.43f;
-            break;  // U
-          case 21:
-            w = 0.42f;
-            break;  // V
-          case 22:
-            w = 0.625f;
-            break;  // W
-          case 23:
-            w = 0.36f;
-            break;  // X
-          case 24:
-            w = 0.4f;
-            break;  // Y
-          case 25:
-            w = 0.34f;
-            break;  // Z
-          case 26:
-            w = 0.37f;
-            break;  // 0
-          case 27:
-            w = 0.28f;
-            break;  // 1
-          case 28:  // NOLINT(bugprone-branch-clone)
-            w = 0.37f;
-            break;  // 2
-          case 29:
-            w = 0.37f;
-            break;  // 3
-          case 30:
-            w = 0.37f;
-            break;  // 4
-          case 31:
-            w = 0.37f;
-            break;  // 5
-          case 32:  // NOLINT(bugprone-branch-clone)
-            w = 0.36f;
-            break;  // 6
-          case 33:
-            w = 0.36f;
-            break;  // 7
-          case 34:  // NOLINT(bugprone-branch-clone)
-            w = 0.37f;
-            break;  // 8
-          case 35:
-            w = 0.37f;
-            break;  // 9
-          case 36:
-            w = 0.18f;
-            break;  // !
-          case 37:
-            w = 0.35f;
-            break;  // ?
-          case 38:
-            w = 0.21f;
-            top_offset = -0.72f;
-            break;  // .
-          case 39:
-            w = 0.30f;
-            top_offset = -0.44f;
-            bot_offset = -0.3f;
-            break;  // -
-          case 40:
-            w = 0.20f;
-            top_offset = -0.3f;
-            bot_offset = 0.0f;
-            break;  // :
-          case 41:
-            w = 0.6f;
-            top_offset = -0.19f;
-            bot_offset = -0.1f;
-            break;  // %
-          case 42:
-            w = 0.54f;
-            top_offset = -0.16f;
-            bot_offset = -0.1f;
-            break;  // #
-          case 43:  // NOLINT(bugprone-branch-clone)
-            w = 0.18f;
-            break;  // upside-down !
-          case 44:
-            w = 0.18f;
-            break;  // space
-          default:
-            break;
-        }
-        bot_offset += 0.04f;
-        right_offset += 0.04f;
-        top_offset += 0.03f;
-        left_offset += 0.03f;
+/// A superscript icon (one shown small and raised next to a name) is
+/// its full-size twin scaled by this...
+constexpr float kSuperscriptIconScale{0.52f};
 
-        g.advance = w * 1.15f;
-        g.x_size = 1.03f;
-        g.y_size = 1.03f;
-        g.tex_min_x = (1.0f / 8.0f) * static_cast<float>(x) + x_offs;
-        g.tex_min_y =
-            (1.0f / 8.0f) * static_cast<float>(y + 1) + y_offs + scale_extra;
-        g.tex_max_x =
-            (1.0f / 8.0f) * static_cast<float>(x + 1) + x_offs + scale_extra;
-        g.tex_max_y = (1.0f / 8.0f) * static_cast<float>(y) + y_offs;
+/// ...and raised so its center sits this far above the baseline (full
+/// size icons center on the row: kTextRowHeight / 2 above its bottom).
+constexpr float kSuperscriptIconCenterHeight{16.44f};
 
-        // Just scooted letters over; account for that.
-        float foo_x = 0.0183f;
-        float foo_y = 0.000f;
-        g.tex_min_x += foo_x;
-        g.tex_max_x += foo_x;
-        g.tex_min_y += foo_y;
-        g.tex_max_y += foo_y;
-
-        // Clamp based on char width.
-        float scale = w * 1.32f;
-        g.x_size *= scale;
-        g.tex_max_x = g.tex_min_x + (g.tex_max_x - g.tex_min_x) * scale;
-
-        // Add bot offset.
-        if (bot_offset != 0.0f) {
-          g.tex_min_y = g.tex_max_y
-                        + (g.tex_min_y - g.tex_max_y)
-                              * ((g.y_size + bot_offset) / g.y_size);
-          g.pen_offset_y -= bot_offset;
-          g.y_size += bot_offset;
-        }
-        // Add left offset.
-        if (left_offset != 0.0f) {
-          g.tex_min_x = g.tex_max_x
-                        + (g.tex_min_x - g.tex_max_x)
-                              * ((g.x_size + left_offset) / g.x_size);
-          g.pen_offset_x -= left_offset;
-          g.x_size += left_offset;
-        }
-        // Add right offset.
-        if (right_offset != 0.0f) {
-          g.tex_max_x = g.tex_min_x
-                        + (g.tex_max_x - g.tex_min_x)
-                              * ((g.x_size + right_offset) / g.x_size);
-          g.x_size += right_offset;
-        }
-        // Add top offset.
-        if (top_offset != 0.0f) {
-          g.tex_max_y = g.tex_min_y
-                        + (g.tex_max_y - g.tex_min_y)
-                              * ((g.y_size + top_offset) / g.y_size);
-          g.y_size += top_offset;
-        }
-
-        if (g.tex_max_x > 1.0f || g.tex_max_x < 0.0f || g.tex_min_x > 1.0
-            || g.tex_min_x < 0.0f || g.tex_max_y > 1.0f || g.tex_max_y < 0.0
-            || g.tex_min_y > 1.0f || g.tex_min_y < 0.0f) {
-          BA_LOG_ONCE(LogName::kBaGraphics, LogLevel::kWarning,
-                      "glyph bounds error");
-        }
-      }
+TextGraphics::TextGraphics()
+    : glyphs_extras_(std::begin(g_glyphs_extras), std::end(g_glyphs_extras)) {
+  // Derive each superscript icon from its full-size twin: scale about
+  // the pen, then raise. (Their own data entries are placeholders.)
+  constexpr float kEm{32.0f};
+  const float kFullCenter{kTextRowHeight * 0.5f - kTextBaselineHeight};
+  const float kRaise{
+      (kSuperscriptIconCenterHeight - kSuperscriptIconScale * kFullCenter)
+      / kEm};
+  for (const SpecialCharSuperscriptPair& pair : kSpecialCharSuperscriptPairs) {
+    const Glyph& full{glyphs_extras_[pair.full_size - 0xE000]};
+    if (full.x_size <= 0.0f || full.advance <= 0.0f) {
+      // Every superscript icon needs its twin's metrics (see
+      // font_big_and_extras_data.h).
+      FatalError("No full-size glyph data for superscript icon "
+                 + std::to_string(pair.superscript) + ".");
     }
+    Glyph& sup{glyphs_extras_[pair.superscript - 0xE000]};
+    sup = full;
+    sup.pen_offset_x = full.pen_offset_x * kSuperscriptIconScale;
+    sup.pen_offset_y = full.pen_offset_y * kSuperscriptIconScale + kRaise;
+    sup.advance = full.advance * kSuperscriptIconScale;
+    sup.x_size = full.x_size * kSuperscriptIconScale;
+    sup.y_size = full.y_size * kSuperscriptIconScale;
   }
 }
 
@@ -866,26 +583,6 @@ auto TextGraphics::GetBigCharIndex(int c) -> int {
   return index;
 }
 
-void TextGraphics::LoadGlyphPage(uint32_t index) {
-  std::scoped_lock lock(glyph_load_mutex_);
-
-  // Its possible someone else coulda loaded it since we last checked.
-  if (g_glyph_pages[index] == nullptr) {
-    char buffer[256];
-    snprintf(buffer, sizeof(buffer), "%s%sba_data%sfonts%sfontSmall%d.fdata",
-             g_core->GetDataDirectory().c_str(), BA_DIRSLASH, BA_DIRSLASH,
-             BA_DIRSLASH, index);
-    FILE* f = g_core->platform->FOpen(buffer, "rb");
-    BA_PRECONDITION(f);
-    BA_PRECONDITION(sizeof(TextGraphics::Glyph[2]) == sizeof(float[18]));
-    uint32_t total_size = sizeof(Glyph) * g_glyph_page_glyph_counts[index];
-    g_glyph_pages[index] = static_cast<Glyph*>(malloc(total_size));
-    BA_PRECONDITION(g_glyph_pages[index]);
-    BA_PRECONDITION(fread(g_glyph_pages[index], total_size, 1, f) == 1);
-    fclose(f);
-  }
-}
-
 void TextGraphics::GetFontPageCharRange(int page, uint32_t* first_char,
                                         uint32_t* last_char) {
   // Our special pages:
@@ -900,29 +597,15 @@ void TextGraphics::GetFontPageCharRange(int page, uint32_t* first_char,
       (*last_char) = kTextMaxUnicodeVal;
       break;
     }
-    case static_cast<int>(FontPage::kExtras1): {
-      (*first_char) = 0xE000;
-      (*last_char) = (*first_char) + 24;
-      break;
-    }
-    case static_cast<int>(FontPage::kExtras2): {
-      (*first_char) = 0xE000 + 25;
-      (*last_char) = (*first_char) + 24;
-      break;
-    }
-    case static_cast<int>(FontPage::kExtras3): {
-      (*first_char) = 0xE000 + 50;
-      (*last_char) = (*first_char) + 24;
-      break;
-    }
-    case static_cast<int>(FontPage::kExtras4): {
-      (*first_char) = 0xE000 + 75;
-      (*last_char) = (*first_char) + 24;
-      break;
-    }
+    case static_cast<int>(FontPage::kExtras1):
+    case static_cast<int>(FontPage::kExtras2):
+    case static_cast<int>(FontPage::kExtras3):
+    case static_cast<int>(FontPage::kExtras4):
     case static_cast<int>(FontPage::kExtras5): {
-      (*first_char) = 0xE000 + 100;
-      (*last_char) = (*first_char) + 24;
+      // Any custom glyph may be on any extras page (each glyph's data
+      // says which); the mesh builder filters by page within this.
+      (*first_char) = 0xE000;
+      (*last_char) = 0xE000 + std::size(g_glyphs_extras) - 1;
       break;
     }
     default: {
@@ -951,29 +634,12 @@ void TextGraphics::GetFontPagesForText(const std::string& text,
 
     bool covered{};
 
-    // For values in the custom-char range (U+E000–U+F8FF) we point at our
-    // own custom page(s)
+    // Our custom glyphs draw from whichever extras page their data names
+    // (other private-use chars go uncovered, like anything else we
+    // lack).
     if (val >= 0xE000 && val <= 0xF8FF) {
-      // The 25 chars after this are in our fontExtras sheet.
-      if (val < 0xE000 + 25) {
-        // Special value denoting our custom font page.
-        page = static_cast<int>(FontPage::kExtras1);
-        covered = true;
-      } else if (val < 0xE000 + 50) {
-        // Special value denoting our custom font page.
-        page = static_cast<int>(FontPage::kExtras2);
-        covered = true;
-      } else if (val < 0xE000 + 75) {
-        // Special value denoting our custom font page.
-        page = static_cast<int>(FontPage::kExtras3);
-        covered = true;
-      } else if (val < 0xE000 + 100) {
-        // Special value denoting our custom font page.
-        page = static_cast<int>(FontPage::kExtras4);
-        covered = true;
-      } else if (val < 0xE000 + 125) {
-        // Special value denoting our custom font page.
-        page = static_cast<int>(FontPage::kExtras5);
+      if (IsSpecialChar(val)) {
+        page = SpecialCharFontPage(val);
         covered = true;
       }
     } else if (val < kGlyphCount) {
@@ -1013,10 +679,19 @@ auto TextGraphics::HaveBigChars(const std::string& text) -> bool {
   return true;  // Success!
 }
 
-inline auto IsSpecialChar(uint32_t val) -> bool {
-  return (val >= 0xE000
-          && val < (0xE000
-                    + kFontExtrasRows * kFontExtrasColumns * kFontExtrasPages));
+// Our custom-glyph tables must cover every SpecialChar (and agree on
+// their size).
+static_assert(std::size(g_glyphs_extras) >= kSpecialCharCodepointEnd - 0xE000);
+static_assert(std::size(g_glyphs_extras_page) == std::size(g_glyphs_extras));
+
+auto TextGraphics::IsSpecialChar(uint32_t val) -> bool {
+  return val >= 0xE000 && val < 0xE000 + std::size(g_glyphs_extras);
+}
+
+auto TextGraphics::SpecialCharFontPage(uint32_t val) -> int {
+  assert(IsSpecialChar(val));
+  return static_cast<int>(FontPage::kExtras1)
+         + g_glyphs_extras_page[val - 0xE000];
 }
 
 auto TextGraphics::HaveChars(const std::string& text) -> bool {
@@ -1035,11 +710,39 @@ auto TextGraphics::HaveChars(const std::string& text) -> bool {
   }
 }
 
-auto TextGraphics::GetGlyph(uint32_t val, bool big) -> TextGraphics::Glyph* {
+auto TextGraphics::HasOSChars(const std::string& text) -> bool {
+  // Fast path: pure-ascii strings (the vast majority -- scores, timers,
+  // plain labels, often re-checked every frame via the warm-up path)
+  // can never contain OS chars (ascii tops out at 0x7F, far inside the
+  // bundled glyph range), so skip the decode allocation entirely.
+  bool ascii_only{true};
+  for (char c : text) {
+    if (static_cast<unsigned char>(c) >= 0x80) {
+      ascii_only = false;
+      break;
+    }
+  }
+  if (ascii_only) {
+    return false;
+  }
+  std::vector<uint32_t> unicode = Utils::UnicodeFromUTF8(text, "cf0d9j");
+  // NOLINTNEXTLINE(readability-use-anyofallof)
+  for (auto&& val : unicode) {
+    // Anything past our glyph range that isn't one of our special chars
+    // goes to the OS (see GetGlyph()).
+    if (val >= kGlyphCount && !IsSpecialChar(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+auto TextGraphics::GetGlyph(uint32_t val, bool big)
+    -> const TextGraphics::Glyph* {
   if (big) {
     int index = GetBigGlyphIndex(val);
     if (index == -1) index = 37;  // default to '?'
-    return &glyphs_big_[index];
+    return &g_glyphs_big[index];
   } else {
     // Special case; if its in our custom range, handle it special.
     if (IsSpecialChar(val)) {
@@ -1050,66 +753,269 @@ auto TextGraphics::GetGlyph(uint32_t val, bool big) -> TextGraphics::Glyph* {
     uint32_t page = g_glyph_map[val];
     uint32_t start_index = g_glyph_page_start_index_map[page];
     uint32_t local_index = val - start_index;
-    if (g_glyph_pages[page] == nullptr) {
-      LoadGlyphPage(page);
-    }
     return &g_glyph_pages[page][local_index];
   }
 }
 
 void TextGraphics::GetOSTextSpanBoundsAndWidth(const std::string& s, Rect* r,
                                                float* width) {
-  assert(g_base->InLogicThread());
+  // Note: callable from ANY thread (logic-thread UI measuring,
+  // background warm-ups, doc-ui background prep). Cache state is
+  // mutex-guarded here and the platform backends handle their own
+  // synchronization.
 
   // Asking the OS to calculate text bounds sounds expensive,
   // so let's use a cache of recent results.
-  auto i = text_span_bounds_cache_map_.find(s);
-  if (i != text_span_bounds_cache_map_.end()) {
-    auto entry = Object::Ref<TextSpanBoundsCacheEntry>(i->second);
-    *r = entry->r;
-    *width = entry->width;
+  {
+    std::scoped_lock lock(text_span_bounds_cache_mutex_);
+    auto i = text_span_bounds_cache_map_.find(s);
+    if (i != text_span_bounds_cache_map_.end()) {
+      *r = i->second.r;
+      *width = i->second.width;
 
-    // Send this entry to the back of the list since we used it.
-    text_span_bounds_cache_.erase(entry->list_iterator_);
-
-    entry->list_iterator_ =
-        text_span_bounds_cache_.insert(text_span_bounds_cache_.end(), entry);
-    return;
+      // Send this entry to the back of the lru list since we used it.
+      text_span_bounds_cache_lru_.splice(text_span_bounds_cache_lru_.end(),
+                                         text_span_bounds_cache_lru_,
+                                         i->second.lru_iterator);
+      return;
+    }
   }
-  auto entry(Object::New<TextSpanBoundsCacheEntry>());
-  entry->string = s;
+
+  // Cache miss.
+
+  // Root-out aid (all builds): a *synchronous* cold measure on the
+  // logic thread can stall on lazy OS font loads (tens of ms = a frame
+  // hitch). Deferring consumers (text meshes, widgets) route through
+  // TryGetOSTextSpanBoundsAndWidth/TryGetStringWidth instead; anything
+  // landing here on the logic thread is a call site that should be
+  // converted to those (or moved to a background thread). The goal is
+  // ZERO expected triggers — treat any sighting as a bug to fix, not
+  // noise to ignore. Logged once per unique span, capped per run;
+  // debug builds add a native stack trace to finger the call site.
+  // Cost note: this lives on the cache-MISS path only (hits return
+  // above), so it adds nothing measurable to normal text flow.
+  if (g_base->InLogicThread() && !ScopedSyncMeasureAck::active()) {
+    // (Logic-thread-only by the check above, so no locking needed.)
+    static std::set<std::string> s_warned_spans;
+    if (s_warned_spans.size() < 10 && s_warned_spans.insert(s).second) {
+      std::string trace_str;
+      if (g_buildconfig.debug_build()) {
+        std::unique_ptr<NativeStackTrace> trace(
+            g_core->platform->GetNativeStackTrace());
+        trace_str = "\n"
+                    + (trace ? trace->FormatForDisplay()
+                             : std::string("<native trace unavailable>"));
+      }
+      g_core->logging->Log(
+          LogName::kBaGraphics, LogLevel::kWarning,
+          "os-text span measured synchronously on the logic thread (span='" + s
+              + "'); cold measures can stall on OS font loads. Prefer the"
+                " TryGet measure variants or a background thread."
+                " (once per unique span, capped per run)"
+              + trace_str);
+    }
+  }
+
+  // Measure *without* holding our lock: a cold measure can
+  // take milliseconds-plus (lazy per-script font loads in the OS
+  // backend) and must not block cache hits on other threads meanwhile.
+  Rect bounds;
+  float bounds_width;
   if (g_buildconfig.enable_os_font_rendering()) {
-    g_core->platform->GetTextBoundsAndWidth(s, &entry->r, &entry->width);
+    g_core->platform->GetTextBoundsAndWidth(s, &bounds, &bounds_width);
   } else {
     BA_LOG_ONCE(
         LogName::kBaGraphics, LogLevel::kError,
         "FIXME: GetOSTextSpanBoundsAndWidth unimplemented on this platform");
-    r->l = 0.0f;
-    r->r = 1.0f;
-    r->t = 1.0f;
-    r->b = 0.0f;
-    *width = 1.0f;
+    bounds.l = 0.0f;
+    bounds.r = 1.0f;
+    bounds.t = 1.0f;
+    bounds.b = 0.0f;
+    bounds_width = 1.0f;
   }
-  entry->list_iterator_ =
-      text_span_bounds_cache_.insert(text_span_bounds_cache_.end(), entry);
-  entry->map_iterator_ =
-      text_span_bounds_cache_map_.insert(std::make_pair(s, entry)).first;
-  *r = entry->r;
-  *width = entry->width;
+  *r = bounds;
+  *width = bounds_width;
 
-  // Keep cache from growing too large.
-  while (text_span_bounds_cache_.size() > 300) {
-    text_span_bounds_cache_map_.erase(
-        text_span_bounds_cache_.front()->map_iterator_);
-    text_span_bounds_cache_.pop_front();
+  std::scoped_lock lock(text_span_bounds_cache_mutex_);
+
+  // Another thread may have measured and inserted this same span while
+  // we were measuring; results are identical so just leave theirs.
+  if (text_span_bounds_cache_map_.contains(s)) {
+    return;
+  }
+  auto lru_iterator =
+      text_span_bounds_cache_lru_.insert(text_span_bounds_cache_lru_.end(), s);
+  text_span_bounds_cache_map_[s] =
+      TextSpanBoundsCacheEntry_{bounds, bounds_width, lru_iterator};
+
+  // Keep cache from growing too large. (Size note: background prep
+  // passes pre-measure big batches — the credits window populates
+  // several hundred spans — and those entries need to survive until
+  // the logic thread's mesh building consumes them, so this must
+  // comfortably exceed such batch sizes. Entries are small; ~1000 is
+  // on the order of 100KB.)
+  //
+  // Eviction-vs-deferral invariant: a background-measured result CAN
+  // in principle be evicted here before its deferred requester
+  // re-polls (would need 1000+ unique spans in between). That is safe
+  // only because deferring consumers re-REQUEST on their next attempt
+  // rather than assuming a completed measure implies a cached result;
+  // each round still converges since the fonts stay warm. Keep that
+  // property if reworking the deferral flow.
+  while (text_span_bounds_cache_lru_.size() > 1000) {
+    text_span_bounds_cache_map_.erase(text_span_bounds_cache_lru_.front());
+    text_span_bounds_cache_lru_.pop_front();
   }
 }
 
+void TextGraphics::WarmUpStringAsync(const std::string& text, bool big) {
+  if (!g_buildconfig.enable_os_font_rendering()) {
+    return;
+  }
+  // The common case by far (scores, timers, plain-ascii labels -- often
+  // re-set every frame) needs no OS spans at all; a quick scan here
+  // beats paying a heap closure, a cross-thread push, and a measure
+  // walk on the assets loop for a guaranteed no-op.
+  if (!HasOSChars(text)) {
+    return;
+  }
+  // Warm-up is purely an optimization, and very early screen-messages
+  // can land before the assets-server loop exists; skip quietly there
+  // (the string then simply gets measured on demand later).
+  if (g_base->assets_server == nullptr
+      || g_base->assets_server->event_loop() == nullptr) {
+    return;
+  }
+  g_base->assets_server->event_loop()->PushCall([this, text, big] {
+    // A plain measure walk; every span it touches lands in the cache
+    // (cold ones pay their font loads here, off the logic thread).
+    GetStringWidth(text, big);
+  });
+}
+
+void TextGraphics::WarmUpCaratMeasuresAsync(const std::string& text, bool big) {
+  if (!g_buildconfig.enable_os_font_rendering() || !HasOSChars(text)) {
+    return;
+  }
+  // One string holding each line's prefixes, one per row; a single
+  // measure walk of it then warms every prefix span.
+  std::vector<uint32_t> chars = Utils::UnicodeFromUTF8(text, "wcm3kf9a");
+  std::vector<uint32_t> prefixes;
+  size_t line_start{};
+  for (size_t i = 0; i <= chars.size(); ++i) {
+    if (i == chars.size() || chars[i] == '\n') {
+      for (size_t end = line_start + 1; end <= i; ++end) {
+        prefixes.insert(prefixes.end(), chars.begin() + line_start,
+                        chars.begin() + end);
+        prefixes.push_back('\n');
+      }
+      line_start = i + 1;
+    }
+  }
+  WarmUpStringAsync(Utils::UTF8FromUnicode(prefixes), big);
+}
+
+auto TextGraphics::TryGetOSTextSpanBoundsAndWidth(const std::string& s, Rect* r,
+                                                  float* width) -> bool {
+  // Debug builds exercise callers' defer branches: every 16th unique
+  // span's first logic-thread Try reports cold even when the warm-up
+  // already landed it (the text-measure analog of baenv's
+  // cache-ninja). A caller missing its defer branch then fails its
+  // assert within a handful of drawn OS-span strings on any run --
+  // instead of only when it loses the warm-up race (which is how the
+  // TextNode defer gap escaped notice; see followups 2026-08-31). The
+  // caller's natural next-frame retry takes the normal path. 1-in-16
+  // rather than every span keeps the visual effect (one deferred
+  // frame for the affected string) below noticeability in non-english
+  // locales while still tripping broken callers quickly.
+  if (g_buildconfig.debug_build() && g_base->InLogicThread()) {
+    std::scoped_lock lock(text_span_bounds_cache_mutex_);
+    // (capped so pathological span churn can't grow this forever)
+    if (debug_chaos_seen_spans_.size() < 10000
+        && debug_chaos_seen_spans_.insert(s).second) {
+      if (debug_chaos_span_count_++ % 16 == 15) {
+        return false;
+      }
+    }
+  }
+  {
+    std::scoped_lock lock(text_span_bounds_cache_mutex_);
+    auto i = text_span_bounds_cache_map_.find(s);
+    if (i != text_span_bounds_cache_map_.end()) {
+      *r = i->second.r;
+      *width = i->second.width;
+      text_span_bounds_cache_lru_.splice(text_span_bounds_cache_lru_.end(),
+                                         text_span_bounds_cache_lru_,
+                                         i->second.lru_iterator);
+      return true;
+    }
+  }
+
+  // Cache miss. Off the logic thread we can simply measure inline.
+  if (!g_base->InLogicThread()) {
+    GetOSTextSpanBoundsAndWidth(s, r, width);
+    return true;
+  }
+
+  // Logic-thread cache miss: measuring inline can stall on lazy OS
+  // font loads (tens of ms), so kick a background measure instead
+  // (dedup'd against ones already in flight) and let the caller defer.
+  {
+    std::scoped_lock lock(text_span_bounds_cache_mutex_);
+    if (!os_span_measures_in_flight_.insert(s).second) {
+      return false;  // Already being measured.
+    }
+  }
+  g_base->assets_server->event_loop()->PushCall([this, s] {
+    Rect r2;
+    float width2;
+    GetOSTextSpanBoundsAndWidth(s, &r2, &width2);
+    {
+      std::scoped_lock lock(text_span_bounds_cache_mutex_);
+      os_span_measures_in_flight_.erase(s);
+    }
+    // Bump AFTER the result is in the cache, so anyone woken by this
+    // is guaranteed to find it.
+    os_span_measure_epoch_.fetch_add(1, std::memory_order_relaxed);
+  });
+  return false;
+}
+
 auto TextGraphics::GetStringWidth(const char* text, bool big) -> float {
+  bool complete{};
+  return StringWidthInternal_(text, big, false, &complete);
+}
+
+auto TextGraphics::TryGetStringWidth(const char* text, bool big)
+    -> std::optional<float> {
+  bool complete{};
+  float width = StringWidthInternal_(text, big, true, &complete);
+  if (!complete) {
+    return {};
+  }
+  return width;
+}
+
+auto TextGraphics::StringWidthInternal_(const char* text, bool big,
+                                        bool allow_defer, bool* complete)
+    -> float {
   assert(Utils::IsValidUTF8(text));
 
-  // even if they ask for the big font, their string might not support it...
-  big = (big && TextGraphics::HaveBigChars(text));
+  *complete = true;
+
+  // Even if they ask for the big font, their string might not support
+  // it. (Same test as HaveBigChars(), but scanning in place: the text
+  // is known valid, so no sanitizing copy or decoded vector needed.)
+  if (big) {
+    for (const char* b = text; *b != 0;) {
+      uint32_t val = Utils::GetUTF8Value(b);
+      Utils::AdvanceUTF8(&b);
+      if (GetBigGlyphIndex(val) == -1 && val != '\n' && val != '\r') {
+        big = false;
+        break;
+      }
+    }
+  }
 
   float char_width = 32.0f;
   const char* t = text;
@@ -1117,15 +1023,37 @@ auto TextGraphics::GetStringWidth(const char* text, bool big) -> float {
   float max_line_length = 0;
 
   // We have the OS render some chars, broken into single-line spans.
-  std::vector<uint32_t> os_span;
+  // A span is always a contiguous run of the input, so we track it as
+  // a byte range rather than collecting and re-encoding code points.
+  // (null when no span is in progress)
+  const char* os_span_begin{};
+
+  // Tally the os-span ending at span_end into line_length. In
+  // allow-defer mode a cold span contributes nothing but flips
+  // 'complete' off (a background measure gets kicked; note we keep
+  // walking so ALL of the string's cold spans get their measures in
+  // flight in one pass).
+  auto tally_span = [&](const char* span_end) {
+    std::string s(os_span_begin, span_end);
+    os_span_begin = nullptr;
+    if (allow_defer) {
+      Rect r;
+      float width{};
+      if (TryGetOSTextSpanBoundsAndWidth(s, &r, &width)) {
+        line_length += width;
+      } else {
+        *complete = false;
+      }
+    } else {
+      line_length += GetOSTextSpanWidth(s);
+    }
+  };
 
   while (*t != 0) {
     if (*t == '\n') {
       // Add/reset os-span.
-      if (!os_span.empty()) {
-        std::string s = Utils::UTF8FromUnicode(os_span);
-        line_length += GetOSTextSpanWidth(s);
-        os_span.clear();
+      if (os_span_begin) {
+        tally_span(t);
       }
       if (line_length > max_line_length) {
         max_line_length = line_length;
@@ -1133,34 +1061,31 @@ auto TextGraphics::GetStringWidth(const char* text, bool big) -> float {
       line_length = 0;
       t++;
     } else {
+      const char* char_begin = t;
       uint32_t val = Utils::GetUTF8Value(t);
       Utils::AdvanceUTF8(&t);
       // Special case: if we're already doing an OS-span, tack certain
       // chars onto it instead of switching back to glyph mode.
       // (to reduce the number of times we switch back and forth)
-      if (TextGraphics::IsOSDrawableAscii(val) && !os_span.empty()) {
-        os_span.push_back(val);
-      } else if (Glyph* g = GetGlyph(val, big)) {
+      if (TextGraphics::IsOSDrawableAscii(val) && os_span_begin) {
+        // (already part of the span's byte range)
+      } else if (const Glyph* g = GetGlyph(val, big)) {
         // If we *had* been building a span, add its length.
-        if (!os_span.empty()) {
-          std::string s = Utils::UTF8FromUnicode(os_span);
-          line_length += GetOSTextSpanWidth(s);
-          os_span.clear();
+        if (os_span_begin) {
+          tally_span(char_begin);
         }
         line_length += char_width * g->advance;
       } else {
-        // Add to os-span.
-        if (g_buildconfig.enable_os_font_rendering()) {
-          os_span.push_back(val);
+        // Add to os-span (starting one if needed).
+        if (g_buildconfig.enable_os_font_rendering() && !os_span_begin) {
+          os_span_begin = char_begin;
         }
       }
     }
   }
   // Tally final span if there is one.
-  if (!os_span.empty()) {
-    std::string s = Utils::UTF8FromUnicode(os_span);
-    line_length += GetOSTextSpanWidth(s);
-    os_span.clear();
+  if (os_span_begin) {
+    tally_span(t);
   }
   // Check last line.
   if (line_length > max_line_length) {
@@ -1219,7 +1144,7 @@ void TextGraphics::BreakUpString(const char* text, float width,
       if (TextGraphics::IsOSDrawableAscii(val) && explicit_bool(false)) {
         // I think I disabled this for consistency?...
         // FIXME FIXME FIXME - handle this along with stuff below..
-      } else if (Glyph* g = GetGlyph(val, false)) {
+      } else if (const Glyph* g = GetGlyph(val, false)) {
         line_length += char_width * g->advance;
       } else {
         // FIXME FIXME FIXME - need to clump non-glyph characters into
@@ -1237,6 +1162,201 @@ void TextGraphics::BreakUpString(const char* text, float width,
       }
     }
   }
+}
+
+// Wrapped lines stay this fraction under the requested width, so float
+// noise in a text widget's own fit check never trips its shrink-to-fit.
+constexpr float kWrapWidthMargin{0.995f};
+
+// How many times WrapString re-fits after measured lines come out wider
+// than their summed segment widths predicted.
+constexpr int kWrapMaxRefits{4};
+
+static auto IsWrapSpace(char c) -> bool { return c == ' ' || c == '\t'; }
+
+namespace {
+
+// One run of a paragraph between line-break opportunities: a line may
+// begin at `begin`. Trailing whitespace (content_end..end) vanishes
+// when a line ends here.
+struct WrapSegment {
+  size_t begin{};
+  size_t content_end{};
+  size_t end{};
+  float content_width{};
+  float full_width{};
+};
+
+}  // namespace
+
+// Split [begin, end) of text (no trailing whitespace) into runs at
+// code-point boundaries, each fitting max_width where possible (at
+// least one code point per run). Only for unbreakable runs too wide
+// for any line; can split a grapheme cluster, which is acceptable for
+// something this rare.
+static void SplitWideWrapSegment(TextGraphics* tg, const std::string& text,
+                                 size_t begin, size_t end, float max_width,
+                                 bool big, std::vector<WrapSegment>* out) {
+  size_t chunk_begin{begin};
+  float chunk_width{};
+  const char* base = text.c_str();
+  const char* p = base + begin;
+  while (static_cast<size_t>(p - base) < end) {
+    const char* next = p;
+    Utils::AdvanceUTF8(&next);
+    auto next_off = static_cast<size_t>(next - base);
+    float width = tg->GetStringWidth(
+        text.substr(chunk_begin, next_off - chunk_begin), big);
+    auto p_off = static_cast<size_t>(p - base);
+    if (width > max_width && p_off > chunk_begin) {
+      out->push_back({chunk_begin, p_off, p_off, chunk_width, chunk_width});
+      chunk_begin = p_off;
+      width = tg->GetStringWidth(text.substr(p_off, next_off - p_off), big);
+    }
+    chunk_width = width;
+    p = next;
+  }
+  if (end > chunk_begin) {
+    out->push_back({chunk_begin, end, end, chunk_width, chunk_width});
+  }
+}
+
+// Fit segments into lines of at most max_width by greedy fill: each
+// line takes as many segments as fit (always at least one, so a lone
+// too-wide segment still gets a line). Returns the index of the first
+// segment of each line.
+static auto FitWrapLines(const std::vector<WrapSegment>& segs, float max_width)
+    -> std::vector<size_t> {
+  std::vector<size_t> starts;
+  size_t n = segs.size();
+  size_t i{};
+  while (i < n) {
+    starts.push_back(i);
+    // The line's width so far, plus the trailing whitespace that
+    // only counts once another segment follows it.
+    double width = segs[i].content_width;
+    double trailing = segs[i].full_width - segs[i].content_width;
+    size_t j = i + 1;
+    while (j < n && width + trailing + segs[j].content_width <= max_width) {
+      width += trailing + segs[j].content_width;
+      trailing = segs[j].full_width - segs[j].content_width;
+      ++j;
+    }
+    i = j;
+  }
+  return starts;
+}
+
+static auto WrapParagraph(TextGraphics* tg, const std::string& para,
+                          float max_width, bool big) -> std::string {
+  // Strip the paragraph's edges.
+  size_t first{};
+  while (first < para.size() && IsWrapSpace(para[first])) {
+    ++first;
+  }
+  size_t last{para.size()};
+  while (last > first && IsWrapSpace(para[last - 1])) {
+    --last;
+  }
+  if (first == last) {
+    return "";
+  }
+  std::string text = para.substr(first, last - first);
+
+  // Fast out for the common case: text that already fits takes one
+  // measure (the same one a text widget makes) instead of a line-break
+  // analysis plus a measure per segment.
+  if (tg->GetStringWidth(text, big) <= max_width) {
+    return text;
+  }
+
+  std::vector<size_t> bounds{0};
+  for (int off : g_core->platform->GetTextLineBreakOffsets(text)) {
+    if (off > static_cast<int>(bounds.back())
+        && off < static_cast<int>(text.size())) {
+      bounds.push_back(static_cast<size_t>(off));
+    }
+  }
+  bounds.push_back(text.size());
+
+  std::vector<WrapSegment> segs;
+  for (size_t b = 0; b + 1 < bounds.size(); ++b) {
+    size_t begin = bounds[b];
+    size_t end = bounds[b + 1];
+    size_t content_end = end;
+    while (content_end > begin && IsWrapSpace(text[content_end - 1])) {
+      --content_end;
+    }
+    float content_width =
+        tg->GetStringWidth(text.substr(begin, content_end - begin), big);
+    if (content_width > max_width) {
+      SplitWideWrapSegment(tg, text, begin, content_end, max_width, big, &segs);
+      segs.back().end = end;
+    } else {
+      segs.push_back({begin, content_end, end, content_width, content_width});
+    }
+    if (end > content_end) {
+      segs.back().full_width +=
+          tg->GetStringWidth(text.substr(content_end, end - content_end), big);
+    }
+  }
+
+  // Summed segment widths can be a hair off the joined line's real
+  // width (OS-text shaping across a segment edge, etc.), so measure the
+  // chosen lines and re-fit tighter if any overflow.
+  float fit_width{max_width};
+  std::vector<std::string> lines;
+  for (int attempt = 0; attempt < kWrapMaxRefits; ++attempt) {
+    std::vector<size_t> starts = FitWrapLines(segs, fit_width);
+    lines.clear();
+    float widest{};
+    for (size_t l = 0; l < starts.size(); ++l) {
+      size_t seg_end = l + 1 < starts.size() ? starts[l + 1] : segs.size();
+      size_t begin = segs[starts[l]].begin;
+      size_t end = segs[seg_end - 1].content_end;
+      lines.push_back(text.substr(begin, end - begin));
+      // (lone segments can't be narrowed by re-fitting; skip them)
+      if (seg_end - starts[l] > 1) {
+        widest = std::max(widest, tg->GetStringWidth(lines.back(), big));
+      }
+    }
+    if (widest <= max_width) {
+      break;
+    }
+    fit_width *= max_width / widest;
+  }
+
+  std::string result;
+  for (size_t l = 0; l < lines.size(); ++l) {
+    if (l > 0) {
+      result += '\n';
+    }
+    result += lines[l];
+  }
+  return result;
+}
+
+auto TextGraphics::WrapString(const std::string& text, float max_width,
+                              bool big) -> std::string {
+  assert(Utils::IsValidUTF8(text));
+  float width = max_width * kWrapWidthMargin;
+  std::string result;
+  size_t para_begin{};
+  while (true) {
+    size_t para_end = text.find('\n', para_begin);
+    bool is_last = para_end == std::string::npos;
+    if (is_last) {
+      para_end = text.size();
+    }
+    result += WrapParagraph(
+        this, text.substr(para_begin, para_end - para_begin), width, big);
+    if (is_last) {
+      break;
+    }
+    result += '\n';
+    para_begin = para_end + 1;
+  }
+  return result;
 }
 
 }  // namespace ballistica::base

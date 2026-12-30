@@ -2,7 +2,11 @@
 
 #include "ballistica/base/base.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,7 +17,11 @@
 #include "ballistica/base/assets/assets_server.h"
 #include "ballistica/base/audio/audio.h"
 #include "ballistica/base/audio/audio_server.h"
+#if BA_ENABLE_AUTOMATION
+#include "ballistica/base/automation/automation.h"
+#endif
 #include "ballistica/base/discord/discord.h"
+#include "ballistica/base/dynamics/bg/bg_dynamics.h"
 #include "ballistica/base/dynamics/bg/bg_dynamics_server.h"
 #include "ballistica/base/graphics/graphics.h"
 #include "ballistica/base/graphics/graphics_server.h"
@@ -38,6 +46,7 @@
 #include "ballistica/core/platform/platform.h"
 #include "ballistica/core/python/core_python.h"
 #include "ballistica/shared/foundation/event_loop.h"
+#include "ballistica/shared/foundation/fatal_error.h"
 #include "ballistica/shared/foundation/macros.h"
 #include "ballistica/shared/generic/utils.h"
 #include "ballistica/shared/math/vector4f.h"
@@ -56,7 +65,6 @@ BaseFeatureSet::BaseFeatureSet()
       assets_server{new AssetsServer()},
       audio{new Audio()},
       audio_server{new AudioServer()},
-      basn_log_behavior_{g_core->platform->GetEnv("BASNLOG") == "1"},
       bg_dynamics{g_core->HeadlessMode() ? nullptr : new BGDynamics},
       bg_dynamics_server{g_core->HeadlessMode() ? nullptr
                                                 : new BGDynamicsServer},
@@ -75,13 +83,24 @@ BaseFeatureSet::BaseFeatureSet()
       text_graphics{new TextGraphics()},
       ui{new UI()},
       utils{new Utils()},
-      discord{g_buildconfig.enable_discord() ? new Discord() : nullptr} {
+      // Only spin up Discord where we've actually done the per-platform
+      // plumbing (desktop today). The compile flag alone is not enough:
+      // the SDK itself builds on mobile, but OAuth redirects there need
+      // a registered URL scheme which we haven't wired up. Leaving the
+      // belt-and-suspenders runtime guard prevents an accidental flag
+      // flip from activating a broken code path.
+      discord(
+          (g_buildconfig.enable_discord() && !g_buildconfig.platform_mobile())
+              ? new Discord()
+              : nullptr) {
   // We're a singleton. If there's already one of us, something's wrong.
   assert(g_base == nullptr);
 
   // We modify some app behavior when run under the server manager.
   auto* envval = getenv("BA_SERVER_WRAPPER_MANAGED");
   server_wrapper_managed_ = (envval && strcmp(envval, "1") == 0);
+#if BA_ENABLE_AUTOMATION
+#endif
 }
 
 void BaseFeatureSet::OnModuleExec(PyObject* module) {
@@ -94,7 +113,7 @@ void BaseFeatureSet::OnModuleExec(PyObject* module) {
   assert(g_core == nullptr);
   g_core = core::CoreFeatureSet::Import();
 
-  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kInfo,
+  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kDebug,
                        "_babase exec begin");
 
   // This locks in a baenv configuration.
@@ -139,7 +158,7 @@ void BaseFeatureSet::OnModuleExec(PyObject* module) {
   assert(!g_base->base_native_import_completed_);
   g_base->base_native_import_completed_ = true;
 
-  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kInfo,
+  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kDebug,
                        "_babase exec end");
 }
 
@@ -341,6 +360,7 @@ void BaseFeatureSet::SuspendApp() {
     // good to go.
     running_loops = EventLoop::GetStillSuspendingEventLoops();
     if (running_loops.empty()) {
+      suspend_end_app_time_millisecs_ = g_core->AppTimeMillisecs();
       if (g_buildconfig.debug_build()) {
         g_core->logging->Log(
             LogName::kBa, LogLevel::kDebug,
@@ -351,8 +371,14 @@ void BaseFeatureSet::SuspendApp() {
       }
       return;
     }
+    // Don't spin at full speed while we wait; we'd be pinning a core at
+    // 100% at exactly the moment the audio thread is trying to ramp its
+    // volume down cleanly (and the OS is snapshotting us/etc).
+    core::Platform::SleepMillisecs(1);
   } while (std::abs(core::Platform::TimeMonotonicMillisecs() - start_time)
            < max_duration);
+
+  suspend_end_app_time_millisecs_ = g_core->AppTimeMillisecs();
 
   // If we made it here, we timed out. Complain.
   std::string msg =
@@ -404,6 +430,13 @@ void BaseFeatureSet::SuspendApp() {
   }
   msg += ").";
 
+  // Say what each straggler is doing; a loop that never suspends is
+  // usually stuck inside one call.
+  for (auto* loop : running_loops) {
+    msg +=
+        "\n  " + loop->name() + " thread is " + loop->DescribeActivity() + ".";
+  }
+
   g_core->logging->Log(LogName::kBa, LogLevel::kError, msg);
 }
 
@@ -423,6 +456,21 @@ void BaseFeatureSet::UnsuspendApp() {
       + std::to_string(core::Platform::TimeMonotonicMillisecs()));
   app_suspended_ = false;
 
+  // App-time should not advance while we're suspended. It clamps each
+  // jump between reads to a fraction of a second, so the first read
+  // after a freeze barely moves it; a big advance means something kept
+  // reading it while we were supposed to be frozen, and timers on
+  // app-time will have run through the suspension.
+  millisecs_t suspended_app_time_advance{g_core->AppTimeMillisecs()
+                                         - suspend_end_app_time_millisecs_};
+  if (suspended_app_time_advance > 1000) {
+    BA_LOG_ONCE(LogName::kBaLifecycle, LogLevel::kWarning,
+                "App-time advanced "
+                    + std::to_string(suspended_app_time_advance)
+                    + "ms while the app was suspended; expected (nearly) 0. "
+                      "Something kept reading app-time during the suspend.");
+  }
+
   // Spin all event-loops back up.
   EventLoop::SetEventLoopsSuspended(false);
 
@@ -436,8 +484,63 @@ void BaseFeatureSet::UnsuspendApp() {
         "UnsuspendApp() completed in "
             + std::to_string(core::Platform::TimeMonotonicMillisecs()
                              - start_time)
-            + "ms.");
+            + "ms (app-time advanced "
+            + std::to_string(suspended_app_time_advance)
+            + "ms while suspended).");
   }
+}
+
+void BaseFeatureSet::DebugSimulateSuspend(seconds_t duration) {
+  // Public builds are never developer builds.
+  bool allowed{};
+  if (!allowed) {
+    throw Exception("Only available in developer builds.");
+  }
+  // Platforms whose OS runs the main thread suspend for real; only
+  // builds running their own main loop can fake it.
+  if (!app_adapter->ManagesMainThreadEventLoop()) {
+    throw Exception("Not available on this platform.");
+  }
+  if (duration < 0.0 || duration > 600.0) {
+    throw Exception("Duration must be between 0 and 600 seconds.");
+  }
+  app_adapter->PushMainThreadCall([duration] {
+    assert(g_base->InMainThread());
+    if (g_base->app_suspended()) {
+      g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kWarning,
+                           "DebugSimulateSuspend: app is already suspended.");
+      return;
+    }
+    g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kInfo, [duration] {
+      char buffer[64];
+      snprintf(buffer, sizeof(buffer), "%.1f", duration);
+      return std::string("Simulating app suspend for ") + buffer + "s.";
+    });
+
+    // Same order as mobile: go inactive, then suspend (SuspendApp waits
+    // for the inactive state to be applied).
+    bool was_active{g_base->app_active()};
+    if (was_active) {
+      g_base->SetAppActive(false);
+    }
+    g_base->SuspendApp();
+
+    // Now freeze like a backgrounded process: the main thread blocks,
+    // and holding the GIL stops every Python thread as well. (Event-loop
+    // threads are already parked and our UDP sockets are closed.)
+    {
+      Python::ScopedInterpreterLock gil;
+      core::Platform::SleepMillisecs(
+          static_cast<millisecs_t>(duration * 1000.0));
+    }
+
+    g_base->UnsuspendApp();
+    if (was_active) {
+      g_base->SetAppActive(true);
+    }
+    g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kInfo,
+                         "Simulated app suspend complete; resumed.");
+  });
 }
 
 void BaseFeatureSet::OnAppShutdownComplete() {
@@ -457,14 +560,9 @@ void BaseFeatureSet::OnAppShutdownComplete() {
 
 void BaseFeatureSet::LogStartupMessage_() {
   char buffer[256];
-  if (g_buildconfig.headless_build()) {
-    snprintf(buffer, sizeof(buffer),
-             "BallisticaKit Headless %s build %d starting...", kEngineVersion,
-             kEngineBuildNumber);
-  } else {
-    snprintf(buffer, sizeof(buffer), "BallisticaKit %s build %d starting...",
-             kEngineVersion, kEngineBuildNumber);
-  }
+  const char* headless_tag = g_buildconfig.headless_build() ? " Headless" : "";
+  snprintf(buffer, sizeof(buffer), "BallisticaKit%s %s build %d starting...",
+           headless_tag, kEngineVersion, kEngineBuildNumber);
   g_core->logging->Log(LogName::kBaApp, LogLevel::kInfo, buffer);
 }
 
@@ -485,13 +583,37 @@ void BaseFeatureSet::set_app_mode(AppMode* mode) {
       app_mode_->OnDeactivate();
     }
 
+    // Music never carries across app-modes. The outgoing mode should
+    // have stopped its own; this catches any that didn't. (Other sounds
+    // are left alone so ui sounds aren't cut off by the switch.)
+    audio_server->PushStopMusicCall();
+
     // Set and build up new one.
     app_mode_ = mode;
+
+    // Publish a thread-safe "real app-mode is active" flag for consumers
+    // that can't touch the logic-thread-only EmptyAppMode singleton
+    // (e.g. the stdin reader). Construct-mode never calls set_app_mode,
+    // so this stays false through the boot-time bring-up phase.
+    app_mode_is_real_.store(mode != EmptyAppMode::GetSingleton());
 
     // App modes each provide their own input-device delegate types.
     input->RebuildInputDeviceDelegates();
 
     app_mode_->OnActivate();
+
+    // Bring our local-network listener up or down to match what the new
+    // mode wants. We apply this only once the new mode is active, so the
+    // socket stays up (and remote-app connections survive) across
+    // switches between modes that both want it.
+    {
+      bool classic_networking = app_mode_->WantsClassicNetworking();
+      bool remote_app_server = app_mode_->WantsRemoteAppServer();
+      app_adapter->PushMainThreadCall([classic_networking, remote_app_server] {
+        g_base->network_reader->SetWantedFeatures(classic_networking,
+                                                  remote_app_server);
+      });
+    }
 
     // Let some stuff know.
     logic->OnAppModeChanged();
@@ -522,6 +644,117 @@ void BaseFeatureSet::RunAppToCompletion() {
   Python::ScopedInterpreterLockRelease gil_release;
 
   g_base->app_adapter->RunMainThreadEventLoopToCompletion();
+
+  StopEventLoopThreads_();
+}
+
+void BaseFeatureSet::StopEventLoopThreads_() {
+  assert(g_core->InMainThread());
+  assert(!Python::HaveGIL());
+
+  // One deadline for all of this, a bit ahead of the shutdown suicide
+  // timer, so a thread that won't stop gets reported as such here
+  // rather than surfacing as a timed-out-shutdown fatal error. The
+  // margin also has to clear the faulthandler traceback dump, which
+  // fires a couple seconds before the suicide timer (see
+  // BasePython::ShutdownFaultHandlerArm()).
+  const millisecs_t margin = 4000;
+  auto now = core::Platform::TimeMonotonicMillisecs();
+  auto deadline = g_core->suicide_deadline()
+                      ? *g_core->suicide_deadline() - margin
+                      : now + 5000;
+  auto remaining = [deadline] {
+    return std::max(millisecs_t{0},
+                    deadline - core::Platform::TimeMonotonicMillisecs());
+  };
+
+  // These are normally near-instant (every loop is idle by now), so
+  // anything slow is worth noise even when it does finish in time.
+  const millisecs_t slow_threshold = 500;
+  auto start_time = now;
+  auto wait_for = [&](EventLoop* loop) -> bool {
+    auto wait_start = core::Platform::TimeMonotonicMillisecs();
+    if (loop->WaitForStopped(std::min(remaining(), slow_threshold))) {
+      return true;
+    }
+    g_core->logging->Log(
+        LogName::kBaLifecycle, LogLevel::kWarning,
+        "Still waiting for the " + loop->name() + " thread to stop after "
+            + std::to_string(core::Platform::TimeMonotonicMillisecs()
+                             - wait_start)
+            + "ms; giving up in " + std::to_string(remaining()) + "ms.");
+    return loop->WaitForStopped(remaining());
+  };
+
+  std::vector<std::string> stuck;
+
+  // The logic thread stops its own loop as the last step of shutdown.
+  // It must stop (and let go of the GIL) before Python gets finalized,
+  // so nothing there can call into a dying interpreter. (We wait
+  // without the GIL; it may need it to finish its last cycle.) It also
+  // feeds the other loops, so it goes first.
+  EventLoop* logic_loop = logic->event_loop();
+  bool logic_stopped = wait_for(logic_loop);
+  if (!logic_stopped) {
+    stuck.emplace_back(logic_loop->name());
+  }
+
+  // Then the loops it feeds. Signal them all, then wait on them all.
+  std::vector<EventLoop*> loops;
+  for (auto* loop :
+       {assets_server->event_loop(), audio_server->event_loop(),
+        bg_dynamics_server ? bg_dynamics_server->event_loop() : nullptr,
+        network_writer->event_loop()}) {
+    if (loop != nullptr) {
+      loops.push_back(loop);
+    }
+  }
+  if (logic_stopped) {
+    for (auto* loop : loops) {
+      loop->RequestExit();
+    }
+    for (auto* loop : loops) {
+      if (!wait_for(loop)) {
+        stuck.emplace_back(loop->name());
+      }
+    }
+  }
+
+  if (!stuck.empty()) {
+    // Something is wedged, possibly while holding the GIL, so we can't
+    // safely take the GIL back to finalize Python (or even to log
+    // through Python). Rather than hanging here or crashing somewhere
+    // misleading in finalization, get out as cleanly as we can, and
+    // report it. Anything still buffered on the Python side is lost.
+    std::string names;
+    for (auto&& name : stuck) {
+      names += (names.empty() ? "" : ", ") + name;
+    }
+    std::string msg = "Thread(s) did not stop after shutdown completed: "
+                      + names + "; exiting without finalizing Python.";
+
+    // Lets tests tag one specific report (see BA_CRASH_TEST_TOKEN in
+    // MonolithicMain()).
+    if (const char* token = getenv("BA_CRASH_TEST_TOKEN")) {
+      if (token[0] != '\0') {
+        msg += std::string(" token=") + token;
+      }
+    }
+    FatalErrorHandling::DoUncleanShutdown(msg);
+  }
+
+  // Everything stopped; the threads are just returning now.
+  logic_loop->JoinThread();
+  for (auto* loop : loops) {
+    loop->JoinThread();
+  }
+
+  auto duration = core::Platform::TimeMonotonicMillisecs() - start_time;
+  g_core->logging->Log(
+      LogName::kBaLifecycle,
+      duration > slow_threshold ? LogLevel::kWarning : LogLevel::kDebug,
+      "Stopped and joined event-loop threads in " + std::to_string(duration)
+          + "ms.");
 }
 
 auto BaseFeatureSet::HavePlus() -> bool {
@@ -622,14 +855,6 @@ void BaseFeatureSet::SetGlobalAppInstanceUUID(std::string value,
   global_app_instance_uuid_expire_time_ = expire_time;
 }
 
-void BaseFeatureSet::PlusDirectSendV1CloudLogs(const std::string& prefix,
-                                               const std::string& suffix,
-                                               bool instant, int* result) {
-  if (plus_soft_ != nullptr) {
-    plus_soft_->DirectSendV1CloudLogs(prefix, suffix, instant, result);
-  }
-}
-
 auto BaseFeatureSet::CreateFeatureSetData(FeatureSetNativeComponent* featureset)
     -> PyObject* {
   return PythonClassFeatureSetData::Create(featureset);
@@ -701,73 +926,26 @@ void BaseFeatureSet::ScreenMessage(const std::string& s, const Vector3f& color,
   });
 }
 
-void BaseFeatureSet::DoV1CloudLog(const std::string& msg) {
-  // We may attempt to import stuff and that should *never* happen before
-  // base is fully imported.
-  if (!IsBaseCompletelyImported()) {
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
-      printf(
-          "WARNING: V1CloudLog called before babase fully imported; "
-          "ignoring.\n");
-    }
-    return;
-  }
-
-  // Even though this part lives here in 'base', this is considered 'classic'
-  // functionality, so silently no-op if classic isn't present.
-  if (!HaveClassic()) {
-    return;
-  }
-
-  // Let the Python layer handle this if possible. PushCall functionality
-  // requires the app to be running, and the call itself requires plus.
-  if (app_started_ && HavePlus()) {
-    python->objs().PushCall(BasePython::ObjID::kHandleV1CloudLogCall);
-    return;
-  }
-
-  // Ok; Python path not available. We might be able to do a direct send.
-
-  // Hack: Currently disabling direct sends for basn to avoid shipping early
-  // logs not containing errors or warnings. Need to clean this system up;
-  // this shouldn't be necessary.
-  if (basn_log_behavior_) {
-    return;
-  }
-
-  // Need plus for direct sends.
-  if (!HavePlus()) {
-    static bool did_warn = false;
-    if (!did_warn) {
-      did_warn = true;
-      printf("WARNING: V1CloudLog direct-sends not available; ignoring.\n");
-    }
-    return;
-  }
-
-  // Only attempt direct sends a few times.
-  if (core::g_early_v1_cloud_log_writes <= 0) {
-    return;
-  }
-
-  // Ok; going ahead with the direct send.
-  core::g_early_v1_cloud_log_writes -= 1;
-  std::string logprefix = "EARLY-LOG:";
-  std::string logsuffix;
-
-  // If we're an early enough error, our global log isn't even available,
-  // so include this whole message as a suffix instead.
-  if (g_core == nullptr) {
-    logsuffix = msg;
-  }
-  Plus()->DirectSendV1CloudLogs(logprefix, logsuffix, false, nullptr);
+void BaseFeatureSet::PushDevConsolePrintCall(
+    std::vector<core::DevConsolePrintEntry> entries) {
+  ui->PushDevConsolePrintCall(std::move(entries));
 }
 
-void BaseFeatureSet::PushDevConsolePrintCall(std::string_view msg, float scale,
-                                             Vector4f color) {
-  ui->PushDevConsolePrintCall(msg, scale, color);
+void BaseFeatureSet::OnOSMusicPlayingChanged(bool playing) {
+  // Nothing to tell before the app is up; the Python music subsystem
+  // reads Platform::os_music_playing() directly whenever it plays
+  // anything, so an early change is picked up then.
+  if (!IsAppStarted()) {
+    return;
+  }
+  logic->event_loop()->PushCall([playing] {
+    auto& objs = g_base->python->objs();
+    auto id = BasePython::ObjID::kOSMusicPlayingChangedCall;
+    if (objs.Exists(id)) {
+      objs.Get(id).Call(PythonRef::Stolen(
+          Py_BuildValue("(O)", playing ? Py_True : Py_False)));
+    }
+  });
 }
 
 PyObject* BaseFeatureSet::GetPyExceptionType(PyExcType exctype) {
@@ -989,6 +1167,17 @@ auto BaseFeatureSet::ClipboardGetText() -> std::string {
                     PyExcType::kRuntime);
   }
   return app_adapter->DoClipboardGetText();
+}
+
+void BaseFeatureSet::ClipboardGetTextAsync(
+    std::function<void(std::optional<std::string>)> call) {
+  BA_PRECONDITION(InLogicThread());
+
+  if (!ClipboardIsSupported()) {
+    logic->event_loop()->PushCall([call = std::move(call)] { call({}); });
+    return;
+  }
+  app_adapter->DoClipboardGetTextAsync(std::move(call));
 }
 
 void BaseFeatureSet::SetAppActive(bool active) {

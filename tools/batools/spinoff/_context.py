@@ -4,10 +4,9 @@
 
 # pylint: disable=too-many-lines
 
-from __future__ import annotations
-
 import os
 import sys
+import shutil
 import fnmatch
 import tempfile
 import subprocess
@@ -259,15 +258,23 @@ class SpinoffContext:
 
         self.dst_name = 'Untitled'
 
+        # An asset-package version whose strings override the src's OS
+        # resource strings (the app's translated name, say) in the
+        # native resource files spinoff writes. ``assetpins`` manages
+        # this pin and fetches the dst's override file from it; spinoff
+        # itself only reads that file (see batools.osstrings).
+        self.os_strings_package: str | None = None
+        self._os_strings_rendered: dict[str, str] | None = None
+
         self._src_config_path = os.path.join(
-            self._src_root, 'config', 'spinoffconfig.py'
+            self._src_root, 'pconfig', 'spinoffconfig.py'
         )
         if not os.path.exists(self._src_config_path):
             raise CleanError(
                 f"Spinoff src config not found at '{self._src_config_path}'."
             )
         self._dst_config_path = os.path.join(
-            self._dst_root, 'config', 'spinoffconfig.py'
+            self._dst_root, 'pconfig', 'spinoffconfig.py'
         )
         if not os.path.exists(self._dst_config_path):
             raise CleanError(
@@ -340,7 +347,7 @@ class SpinoffContext:
 
             # Omit its config file.
             # Make sure this featureset exists on src.
-            fsconfigpath = f'config/featuresets/featureset_{fsname}.py'
+            fsconfigpath = f'pconfig/featuresets/featureset_{fsname}.py'
             paths.add(fsconfigpath)
 
             # Omit its Python package.
@@ -350,9 +357,9 @@ class SpinoffContext:
             # Omit its C++ dir.
             paths.add(f'src/ballistica/{fsname}')
 
-            # Omits its meta dir.
-            fsmetapackagename = featureset.name_python_package_meta
-            paths.add(f'src/meta/{fsmetapackagename}')
+            # Omits its codegen dir.
+            fscodegenpackagename = featureset.name_python_package_codegen
+            paths.add(f'src/codegen/{fscodegenpackagename}')
 
             # Omit its tests package.
             fstestspackagename = featureset.name_python_package_tests
@@ -723,6 +730,18 @@ class SpinoffContext:
         hashfiles.add(self._src_config_path)
         hashfiles.add(self._dst_config_path)
 
+        # OS resource strings are rendered (not just filtered) when the
+        # dst overrides some, so their renderer and the dst's override
+        # values count too.
+        import batools.osstrings
+
+        hashfiles.add(batools.osstrings.__file__)
+        override_path = os.path.join(
+            self._dst_root, batools.osstrings.OVERRIDE_PATH
+        )
+        if os.path.exists(override_path):
+            hashfiles.add(override_path)
+
         self._envhash = get_files_hash(sorted(hashfiles))
 
     def _read_state(self) -> None:
@@ -765,12 +784,12 @@ class SpinoffContext:
         start_line = (
             '# Ignore everything managed by spinoff.\n'
             '# To control this, modify src_write_paths in'
-            " 'config/spinoffconfig.py'.\n"
+            " 'pconfig/spinoffconfig.py'.\n"
             "# If you ever want to 'flatten' your project and remove it"
             ' from spinoff\n'
             '# control completely: simply delete this section, delete'
             " the 'tools/spinoff'\n"
-            "# symlink, and delete 'config/spinoffconfig.py'. Then you can add"
+            "# symlink, and delete 'pconfig/spinoffconfig.py'. Then you can add"
             ' everything\n'
             '# in its current state to your git repo and forget that spinoff'
             ' ever existed.'
@@ -863,6 +882,12 @@ class SpinoffContext:
                     endindex = index
                     while end_tag not in lines[endindex]:
                         endindex += 1
+                        if endindex >= len(lines):
+                            raise RuntimeError(
+                                f"spinoff strip-tag '{begin_tag}' on line"
+                                f' {index + 1} has no matching'
+                                f" '{end_tag}'."
+                            )
 
                     # If the line after us is blank,
                     # include it too to keep spacing clean.
@@ -1034,6 +1059,10 @@ class SpinoffContext:
     def _filter_file(self, src_path: str, text: str) -> str:
         """Run filtering on a given file."""
 
+        # Native OS resource files are re-rendered with the dst's
+        # string overrides (if it has any) before normal filtering.
+        text = self._os_strings_render(src_path, text)
+
         # Run our registered filter call.
         out = self.filter_file_call(self, src_path, text)
 
@@ -1066,6 +1095,45 @@ class SpinoffContext:
             )
 
         return out
+
+    def _os_strings_render(self, src_path: str, text: str) -> str:
+        """A src file's contents with the dst's OS-string overrides in.
+
+        Returns ``text`` untouched for files that aren't OS resource
+        outputs, or when the dst overrides nothing (the src's own
+        rendering is then exactly right).
+        """
+        from batools import osstrings
+
+        if self.os_strings_package is None:
+            return text
+        if self._os_strings_rendered is None:
+            override_path = Path(self._dst_root, osstrings.OVERRIDE_PATH)
+            if not override_path.exists():
+                raise CleanError(
+                    f'ctx.os_strings_package is set but'
+                    f' {osstrings.OVERRIDE_PATH} does not exist; run'
+                    ' `tools/pcommand assetpins update all latest`.'
+                )
+            override = osstrings.OsStringsData.load(override_path)
+            if override.apverid != self.os_strings_package:
+                raise CleanError(
+                    f'{osstrings.OVERRIDE_PATH} was fetched from'
+                    f' {override.apverid}, but ctx.os_strings_package is'
+                    f' {self.os_strings_package}; run'
+                    ' `tools/pcommand assetpins update all latest`.'
+                )
+            base = osstrings.OsStringsData.load(
+                Path(self._src_root, osstrings.DATA_PATH)
+            )
+            existing = {
+                path: Path(self._src_root, path).read_text(encoding='utf-8')
+                for path in osstrings.APPLE_PLISTS
+            }
+            self._os_strings_rendered = osstrings.render_files(
+                osstrings.merge(base, override), existing
+            )
+        return self._os_strings_rendered.get(src_path, text)
 
     def _ensure_parent_repo_tool_configs_exist(self) -> None:
         if not self._built_parent_repo_tool_configs:
@@ -1210,7 +1278,6 @@ class SpinoffContext:
         dst_path_full: str,
         key: str,
     ) -> None:
-        # pylint: disable=too-many-positional-arguments
 
         # Ick; dst changed.  Now the only way we allow
         # the delete is if we can re-filter its src
@@ -1483,7 +1550,7 @@ class SpinoffContext:
         self._validate_final_lists()
         self._handle_recache_entities()
 
-        if os.system('which colordiff > /dev/null 2>&1') == 0:
+        if shutil.which('colordiff') is not None:
             display_diff_cmd = 'colordiff'
         else:
             print(
@@ -1528,7 +1595,6 @@ class SpinoffContext:
         dst_path_full: str,
         display_diff_cmd: str,
     ) -> None:
-        # pylint: disable=too-many-positional-arguments
 
         if os.path.isfile(src_path_full) and os.path.isfile(dst_path_full):
             # We want to show how this update would change the dst file,
@@ -1553,15 +1619,16 @@ class SpinoffContext:
             else:
                 diff_src_path_full = src_path_full
                 delete_file_name = None
-            result = os.system(
-                f'diff "{diff_src_path_full}" "{dst_path_full}"'
-                f' > /dev/null 2>&1'
-            )
+            result = subprocess.run(
+                ['diff', diff_src_path_full, dst_path_full],
+                capture_output=True,
+                check=False,
+            ).returncode
             if result != 0:
                 print(f'\n{dst_path}:')
-                os.system(
-                    f'{display_diff_cmd} "{dst_path_full}"'
-                    f' "{diff_src_path_full}"'
+                subprocess.run(
+                    [display_diff_cmd, dst_path_full, diff_src_path_full],
+                    check=False,
                 )
                 print('')
 

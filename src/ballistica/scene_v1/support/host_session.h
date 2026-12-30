@@ -77,6 +77,14 @@ class HostSession : public Session {
     assert(scene_.exists());
     return scene_.get();
   }
+  /// Create a session-scene SpazDef or depiction (the lobby's choosers
+  /// show players' cloud looks with these). Like everything in a scene,
+  /// only for that scene's own nodes. Same lifecycle as HostActivity's:
+  /// refcounted, marked dead at session teardown, dumped for late
+  /// joiners.
+  auto NewSpazDef(const std::string& json) -> Object::Ref<SpazDef> override;
+  auto NewDepiction(const std::string& json)
+      -> Object::Ref<SceneDepiction> override;
   void RegisterContextCall(base::PythonContextCall* call) override;
   auto GetSceneStream() const -> SessionStream* { return output_stream_.get(); }
   auto is_main_menu() const -> bool {
@@ -99,10 +107,20 @@ class HostSession : public Session {
   // New HostActivities should call this in their constructors.
   void AddHostActivity(HostActivity* sgc);
 
-  auto GetUnusedPlayerName(Player* p, const std::string& base_name)
-      -> std::string;
+  /// The number ``p`` takes so ``base_name`` doesn't collide with
+  /// another player's name (1 = unnumbered; see base::NumberNameText).
+  auto GetUnusedPlayerNameNumber(Player* p, const std::string& base_name)
+      -> int;
   auto ContextAllowsDefaultTimerTypes() -> bool override;
   auto TimeToNextEvent() -> std::optional<microsecs_t> override;
+
+  /// The session's fixed asset-package universe (sorted apverids),
+  /// snapshotted from the app-run hosting set at session creation.
+  /// Position in this list is the wire pkg-index (see
+  /// SessionCommand::kDeclareAssetPackage).
+  auto asset_package_universe() const -> const std::vector<std::string>& {
+    return asset_package_universe_;
+  }
 
  private:
   void StepScene();
@@ -111,6 +129,7 @@ class HostSession : public Session {
   void IssuePlayerLeft(Player* player);
 
   bool is_main_menu_;  // FIXME: Remove this.
+  std::vector<std::string> asset_package_universe_;
   Object::Ref<SessionStream> output_stream_;
   Timer* step_scene_timer_;
   millisecs_t base_time_millisecs_{};
@@ -123,6 +142,8 @@ class HostSession : public Session {
   // clear them as we are shutting down and ensure nothing runs after that
   // point.
   std::list<Object::WeakRef<base::PythonContextCall> > python_calls_;
+  std::list<Object::WeakRef<SpazDef> > spaz_defs_;
+  std::list<Object::WeakRef<SceneDepiction> > depictions_;
   std::vector<Object::Ref<Player> > players_;
   int next_player_id_{};
 

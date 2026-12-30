@@ -2,30 +2,84 @@ cmake_minimum_required(VERSION 3.18)
 project(BallisticaKit)
 
 option(HEADLESS "build headless server" OFF)
-option(TEST_BUILD "include testing features" OFF)
-option(DISCORD "enable Discord" OFF)
-option(REQUIRE_OS_FONT_RENDERING "fail if pangocairo is not found" OFF)
-option(STATIC_BUILD "build with static libs" OFF)
+option(DISCORD "enable Discord Social SDK integration" OFF)
+option(REQUIRE_OS_FONT_RENDERING "fail if pangocairo is not found" ON)
+option(PORTABLE "self-contained Linux build using bundled deps" OFF)
 
-# Requiring minimum of C++20 currently.
-set(CMAKE_CXX_STANDARD 20)
+# Which app variant to build. Variant describes the distribution
+# audience for a build (who it is distributed to and how the master
+# server should classify it); it is orthogonal to build type and
+# headless-ness. See the AppVariant enum in tools/bacommon/app.py for
+# the full story.
+set(VARIANT generic CACHE STRING "app variant to build")
+set(BA_VALID_VARIANTS generic test_build server server_basn steam)
+if(NOT VARIANT IN_LIST BA_VALID_VARIANTS)
+  message(FATAL_ERROR
+    "Invalid VARIANT '${VARIANT}'; expected one of: ${BA_VALID_VARIANTS}.")
+endif()
+# Requiring minimum of C++23 currently.
+set(CMAKE_CXX_STANDARD 23)
 set(PROJECT_ROOT_DIR "${CMAKE_CURRENT_LIST_DIR}/..")
 
-# ============= STATIC BUILD CONFIGURATION =============
-if(STATIC_BUILD)
-  # Prefer static libraries for find_package
-  # set(CMAKE_FIND_LIBRARY_SUFFIXES ".a" ".lib" ${CMAKE_FIND_LIBRARY_SUFFIXES})
-  set(BA_OPENAL_LIB "${PROJECT_ROOT_DIR}/build/static_dependencies/libopenal.a")
-  set(BA_OPENAL_INCLUDE_DIR "${PROJECT_ROOT_DIR}/build/static_dependencies/include")
-
-  set(PKG_CONFIG_STATIC ON)
-  set(Python3_USE_STATIC_LIBS ON)
-  message(STATUS "Static build enabled - configuring for static libraries")
-endif() #STATIC_BUILD
+# ============= PORTABLE BUILD CONFIGURATION =============
+# Self-contained Linux builds (Steam, the downloads page): link our own
+# Python, OpenSSL, OpenAL Soft, zstd, etc. statically from
+# src/external/linux-portable-deps (built in Valve's Steam Runtime SDK
+# container by `make linux-portable-deps-cloud`) instead of the build
+# host's libraries, and link the C++ runtime statically. Meant to be
+# configured inside that same SDK container; see
+# docs/initiatives/linux-portable-builds.md.
+if(PORTABLE)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "PORTABLE builds are Linux-only.")
+  endif()
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+    set(_BA_PORTABLE_ARCH x86_64)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    set(_BA_PORTABLE_ARCH arm64)
+  else()
+    message(FATAL_ERROR
+      "PORTABLE: unsupported arch ${CMAKE_SYSTEM_PROCESSOR}.")
+  endif()
+  # Debug builds pair with the --with-pydebug Python flavor.
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_BA_PORTABLE_DEPS
+      "${PROJECT_ROOT_DIR}/src/external/linux-portable-deps-debug")
+    set(_BA_PORTABLE_PYLIB "libpython3.14d.a")
+  else()
+    set(_BA_PORTABLE_DEPS
+      "${PROJECT_ROOT_DIR}/src/external/linux-portable-deps")
+    set(_BA_PORTABLE_PYLIB "libpython3.14.a")
+  endif()
+  set(_BA_PORTABLE_LIBDIR "${_BA_PORTABLE_DEPS}/lib/linux_${_BA_PORTABLE_ARCH}")
+  if(NOT EXISTS "${_BA_PORTABLE_LIBDIR}/${_BA_PORTABLE_PYLIB}")
+    message(FATAL_ERROR
+      "PORTABLE: bundled deps not found at ${_BA_PORTABLE_LIBDIR};"
+      " run 'make linux-portable-deps-cloud'.")
+  endif()
+  message(STATUS "Portable build using deps in ${_BA_PORTABLE_LIBDIR}")
+endif()
 # =======================================================
 
 # Stuff applying everywhere.
 add_library(common_deps INTERFACE)
+
+# zstd, for game-packet compression (scene_v1/support/zstd_packet_codec).
+# The header is vendored (src/external/zstd, matching the 1.5.7 that our
+# embedded Apple/Android pythons carry); the library is the system one
+# that Python links (brew 'zstd' on mac, libzstd-dev on Linux; we only
+# use the stable API so any 1.4+ is fine), or the bundled static one in
+# portable builds.
+find_package(PkgConfig REQUIRED)
+target_include_directories(common_deps INTERFACE
+  ${PROJECT_ROOT_DIR}/src/external/zstd/include)
+if(PORTABLE)
+  target_link_libraries(common_deps INTERFACE
+    "${_BA_PORTABLE_LIBDIR}/libzstd.a")
+else()
+  pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+  target_link_libraries(common_deps INTERFACE PkgConfig::ZSTD)
+endif()
   
 # Stuff applying to all ba targets.
 add_library(ba_deps INTERFACE)
@@ -42,58 +96,142 @@ if(APPLE)
   if(_brew_rc EQUAL 0)
     set(_pcdir "${_OPENAL_SOFT_PREFIX}/lib/pkgconfig")
     set(ENV{PKG_CONFIG_PATH} "$ENV{PKG_CONFIG_PATH}:${_pcdir}")
-  endif()  
-  
+  endif()
+
 endif()  # APPLE
 
-set(Python3_FIND_FRAMEWORK NEVER)
-# TODO: Look into using Development.Module/Development.Embed here.
-find_package(Python3 3.13 EXACT REQUIRED COMPONENTS Development)
+if(PORTABLE)
+  # Our bundled static Python (all extension modules built in) plus the
+  # static libs it links against. The engine reads the stdlib from the
+  # staged pylib dir next to ba_data (BA_CONTAINS_PYTHON_DIST), as on
+  # Android/Apple.
+  add_library(Python3::Python INTERFACE IMPORTED)
+  target_include_directories(Python3::Python INTERFACE
+    "${_BA_PORTABLE_DEPS}/include/python3.14")
+  target_link_libraries(Python3::Python INTERFACE
+    "${_BA_PORTABLE_LIBDIR}/${_BA_PORTABLE_PYLIB}"
+    "${_BA_PORTABLE_LIBDIR}/libssl.a"
+    "${_BA_PORTABLE_LIBDIR}/libcrypto.a"
+    "${_BA_PORTABLE_LIBDIR}/libffi.a"
+    "${_BA_PORTABLE_LIBDIR}/libsqlite3.a"
+    "${_BA_PORTABLE_LIBDIR}/liblzma.a"
+    "${_BA_PORTABLE_LIBDIR}/libbz2.a"
+    "${_BA_PORTABLE_LIBDIR}/libz.a"
+    "${_BA_PORTABLE_LIBDIR}/libuuid.a"
+    "${_BA_PORTABLE_LIBDIR}/libzstd.a"
+    m dl pthread util)
+  target_compile_definitions(common_deps INTERFACE BA_CONTAINS_PYTHON_DIST=1)
+else()
+  set(Python3_FIND_FRAMEWORK NEVER)
+  # TODO: Look into using Development.Module/Development.Embed here.
+  find_package(Python3 3.14 EXACT REQUIRED COMPONENTS Development)
+endif()
 
-  
 if(HEADLESS)
   target_compile_definitions(common_deps INTERFACE BA_HEADLESS_BUILD=1)
 else()
-  find_package(PkgConfig REQUIRED)
-  
-  pkg_check_modules(OPENAL REQUIRED IMPORTED_TARGET openal)
-  pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
-  
-  if(STATIC_BUILD)
-    message(WARNING "Static build enabled - ensure that all dependencies are available as static libraries and that the appropriate -dev packages are installed.")
-    add_library(openal STATIC IMPORTED)
-    set_target_properties(openal PROPERTIES IMPORTED_LOCATION ${BA_OPENAL_LIB})
-    set_target_properties(openal PROPERTIES IMPORTED_INCLUDE_DIRECTORIES "${BA_OPENAL_INCLUDE_DIR}")
-    target_include_directories(ba_deps INTERFACE ${BA_OPENAL_INCLUDE_DIR})
+  if(PORTABLE)
+    # (The engine includes <al.h> directly, as OpenAL's pkg-config sets
+    # up, so point at the AL subdir.)
+    add_library(BaOpenAL INTERFACE IMPORTED)
+    target_include_directories(BaOpenAL INTERFACE
+      "${_BA_PORTABLE_DEPS}/include/AL")
+    target_link_libraries(BaOpenAL INTERFACE
+      "${_BA_PORTABLE_LIBDIR}/libopenal.a")
+    set(_BA_OPENAL_LIB BaOpenAL)
+  else()
+    pkg_check_modules(OPENAL REQUIRED IMPORTED_TARGET openal)
+    set(_BA_OPENAL_LIB PkgConfig::OPENAL)
   endif()
+  pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
   pkg_check_modules(OGG REQUIRED IMPORTED_TARGET ogg)
   pkg_check_modules(VORBISFILE REQUIRED IMPORTED_TARGET vorbisfile)
   
-  # On linux, prefer modern libOpenGL.so over legacy libGL.so.
-  set(OpenGL_GL_PREFERENCE GLVND)
-  find_package(OpenGL REQUIRED)
-  
-
-  if(STATIC_BUILD)
-    target_link_libraries(ba_deps INTERFACE
-      openal
-      PkgConfig::SDL2
-      PkgConfig::OGG
-      PkgConfig::VORBISFILE
-      OpenGL::GL
-    )
+  # On linux, prefer modern libOpenGL.so over legacy libGL.so -- except
+  # in portable builds: the Steam Runtime (sniper) ships libGL.so.1 but
+  # not libOpenGL.so.0, and libGL.so.1 is what every GL-capable system
+  # has.
+  if(PORTABLE)
+    set(OpenGL_GL_PREFERENCE LEGACY)
   else()
-    target_link_libraries(ba_deps INTERFACE
-      PkgConfig::OPENAL
-      PkgConfig::SDL2
-      PkgConfig::OGG
-      PkgConfig::VORBISFILE
-      OpenGL::GL
-    )
+    set(OpenGL_GL_PREFERENCE GLVND)
   endif()
 
-  # Optional: Pango+Cairo for OS font rendering on Linux/macOS cmake builds.
-  # Pass -DREQUIRE_OS_FONT_RENDERING=ON to make this a hard requirement.
+  # GL backend selection. On macOS we build against ANGLE (GL ES -> Metal)
+  # when the vendored xcframework is present, and otherwise fall back to the
+  # (deprecated) system desktop GL. The fallback is deliberate: the public
+  # repo doesn't ship the ANGLE xcframework, so this keeps public macOS cmake
+  # builds working. BALLISTICA_USE_ANGLE forces the choice -- AUTO (default;
+  # ANGLE if present), ON (require it, error if missing), OFF (desktop GL).
+  set(_BA_USE_ANGLE OFF)
+  if(APPLE)
+    set(BALLISTICA_USE_ANGLE "AUTO" CACHE STRING
+      "macOS GL backend: AUTO (ANGLE if present) / ON (require) / OFF (desktop GL)")
+    set(_BA_ANGLE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../src/external/angle-apple")
+    set(_BA_ANGLE_DEBUG_ROOT
+      "${CMAKE_CURRENT_SOURCE_DIR}/../src/external/angle-apple-debug")
+    # macOS ANGLE ships as bare dylibs (id @rpath/libX.dylib, already signed) in
+    # the macos/ subdir. The .xcframeworks alongside are framework-form for the
+    # iOS/tvOS Xcode consumers; this desktop/SDL build uses the bare dylibs (SDL
+    # wants libEGL + libGLESv2 as sibling bare dylibs named libX.dylib anyway).
+    set(_BA_ANGLE_GLES "${_BA_ANGLE_ROOT}/macos/libGLESv2.dylib")
+    if(BALLISTICA_USE_ANGLE STREQUAL "OFF")
+      # Forced desktop GL.
+    elseif(EXISTS "${_BA_ANGLE_GLES}")
+      set(_BA_USE_ANGLE ON)
+    elseif(BALLISTICA_USE_ANGLE STREQUAL "ON")
+      message(FATAL_ERROR
+        "BALLISTICA_USE_ANGLE=ON but no ANGLE dylibs found at "
+        "${_BA_ANGLE_ROOT}/macos. Run 'make angle-apple-build' + "
+        "'make angle-apple-gather' first, or use AUTO/OFF.")
+    endif()
+  endif()
+
+  if(_BA_USE_ANGLE)
+    # A Debug build uses the debug/validation ANGLE variant when it's vendored
+    # (ANGLE asserts + Metal validation + GL trace, to surface GL-usage bugs);
+    # any other config -- or a Debug build without the debug variant present --
+    # uses the normal (optimized) one. Headers always come from the normal
+    # root (the debug root ships no include/ tree).
+    set(_BA_ANGLE_LIB_ROOT "${_BA_ANGLE_ROOT}")
+    set(_BA_ANGLE_VARIANT "release")
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND EXISTS
+       "${_BA_ANGLE_DEBUG_ROOT}/macos/libGLESv2.dylib")
+      set(_BA_ANGLE_LIB_ROOT "${_BA_ANGLE_DEBUG_ROOT}")
+      set(_BA_ANGLE_VARIANT "debug/validation")
+    endif()
+    # Use the bare macos/ dylibs directly: they already have id @rpath/libX.dylib
+    # and are signed, so there's no framework extraction / install_name_tool /
+    # re-sign to do. The ANGLE-DYLIB STAGING step below copies them next to the
+    # binary; SDL is pointed at libEGL.dylib and finds libGLESv2.dylib beside it.
+    set(_BA_ANGLE_GLES "${_BA_ANGLE_LIB_ROOT}/macos/libGLESv2.dylib")
+    set(_BA_ANGLE_EGL "${_BA_ANGLE_LIB_ROOT}/macos/libEGL.dylib")
+    message(STATUS
+      "Ballistica GL backend: ANGLE (GL ES -> Metal) [${_BA_ANGLE_VARIANT}]")
+    target_compile_definitions(common_deps INTERFACE BA_OPENGL_IS_ES=1)
+    target_include_directories(ba_deps INTERFACE "${_BA_ANGLE_ROOT}/include")
+    set(_BA_GL_LIBS "${_BA_ANGLE_GLES}" "${_BA_ANGLE_EGL}")
+  else()
+    if(APPLE)
+      message(STATUS "Ballistica GL backend: system desktop GL")
+    endif()
+    find_package(OpenGL REQUIRED)
+    set(_BA_GL_LIBS OpenGL::GL)
+  endif()
+
+  target_link_libraries(ba_deps INTERFACE
+    ${_BA_OPENAL_LIB}
+    PkgConfig::SDL3
+    PkgConfig::OGG
+    PkgConfig::VORBISFILE
+    ${_BA_GL_LIBS}
+  )
+
+  # Pango+Cairo for OS font rendering (unicode text rendering + line
+  # breaks) on Linux/macOS cmake builds. Required by default so a
+  # missing pangocairo fails the configure loudly instead of silently
+  # producing a build with the internal fallback text handling; pass
+  # -DREQUIRE_OS_FONT_RENDERING=OFF to allow building without it.
   if(REQUIRE_OS_FONT_RENDERING)
     pkg_check_modules(PANGOCAIRO REQUIRED IMPORTED_TARGET pangocairo)
   else()
@@ -106,8 +244,19 @@ else()
 
 endif()
 
-if(TEST_BUILD)
-  target_compile_definitions(common_deps INTERFACE BA_VARIANT_TEST_BUILD=1)
+# Define the selected variant for the engine
+# (BA_VARIANT_TEST_BUILD=1 etc.); buildconfig_cmake.h maps it to its
+# runtime string.
+string(TOUPPER ${VARIANT} BA_VARIANT_UPPER)
+target_compile_definitions(common_deps
+  INTERFACE BA_VARIANT_${BA_VARIANT_UPPER}=1)
+
+# Opt-in automation control channel (in-process Python dispatch; on
+# POSIX platforms also a local FIFO command entry point). Unstable,
+# unsupported public API — gated off by default; users opt in via
+# -DENABLE_AUTOMATION=ON.
+if(ENABLE_AUTOMATION)
+  target_compile_definitions(common_deps INTERFACE BA_ENABLE_AUTOMATION=1)
 endif()
 
 set(BA_SRC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../src")
@@ -126,6 +275,15 @@ target_compile_definitions(common_deps INTERFACE
 # Go with -O3 for non-debug builds.
 target_compile_options(common_deps INTERFACE
   $<$<NOT:$<CONFIG:Debug>>:-O3>
+)
+
+# GCC on ARM emits informational -Wpsabi notes about the GCC 10.1
+# C++17 calling-convention fix (e.g. for std::pair<float, float>
+# returns). They only matter when mixing objects from pre-10.1 and
+# post-10.1 compilers in one binary, which we never do, so silence
+# them.
+target_compile_options(common_deps INTERFACE
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>
 )
 
 set(ODE_SRC_ROOT ${BA_SRC_ROOT}/external/open_dynamics_engine-ef)
@@ -220,7 +378,10 @@ endif()
 target_link_libraries(ode PRIVATE common_deps)
 
 set(BALLISTICA_SOURCES
+  ${BA_SRC_ROOT}/external/monocypher/monocypher.c
+  ${BA_SRC_ROOT}/external/monocypher/monocypher-ed25519.c
   ${BA_SRC_ROOT}/external/qr_code_generator/QrCode.cpp
+  ${BA_SRC_ROOT}/external/yyjson/yyjson.c
   # AUTOGENERATED_PUBLIC_BEGIN (this section is managed by the "update_project" tool)
   ${BA_SRC_ROOT}/ballistica/base/app_adapter/app_adapter.cc
   ${BA_SRC_ROOT}/ballistica/base/app_adapter/app_adapter.h
@@ -232,6 +393,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/app_adapter/app_adapter_sdl.h
   ${BA_SRC_ROOT}/ballistica/base/app_adapter/app_adapter_vr.cc
   ${BA_SRC_ROOT}/ballistica/base/app_adapter/app_adapter_vr.h
+  ${BA_SRC_ROOT}/ballistica/base/app_adapter/offscreen_gl_windows.cc
+  ${BA_SRC_ROOT}/ballistica/base/app_adapter/offscreen_gl_windows.h
   ${BA_SRC_ROOT}/ballistica/base/app_mode/app_mode.cc
   ${BA_SRC_ROOT}/ballistica/base/app_mode/app_mode.h
   ${BA_SRC_ROOT}/ballistica/base/app_mode/empty_app_mode.cc
@@ -247,10 +410,20 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/app_platform/windows/app_platform_windows.h
   ${BA_SRC_ROOT}/ballistica/base/assets/asset.cc
   ${BA_SRC_ROOT}/ballistica/base/assets/asset.h
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_archive.cc
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_archive.h
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_blob.cc
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_blob.h
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_name_compat.cc
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_name_compat.h
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_package_registry.cc
+  ${BA_SRC_ROOT}/ballistica/base/assets/asset_package_registry.h
   ${BA_SRC_ROOT}/ballistica/base/assets/assets.cc
   ${BA_SRC_ROOT}/ballistica/base/assets/assets.h
   ${BA_SRC_ROOT}/ballistica/base/assets/assets_server.cc
   ${BA_SRC_ROOT}/ballistica/base/assets/assets_server.h
+  ${BA_SRC_ROOT}/ballistica/base/assets/builtin_strings.cc
+  ${BA_SRC_ROOT}/ballistica/base/assets/builtin_strings.h
   ${BA_SRC_ROOT}/ballistica/base/assets/collision_mesh_asset.cc
   ${BA_SRC_ROOT}/ballistica/base/assets/collision_mesh_asset.h
   ${BA_SRC_ROOT}/ballistica/base/assets/data_asset.cc
@@ -275,30 +448,46 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/audio/audio_source.h
   ${BA_SRC_ROOT}/ballistica/base/audio/audio_streamer.cc
   ${BA_SRC_ROOT}/ballistica/base/audio/audio_streamer.h
+  ${BA_SRC_ROOT}/ballistica/base/audio/ogg_blob_source.cc
+  ${BA_SRC_ROOT}/ballistica/base/audio/ogg_blob_source.h
   ${BA_SRC_ROOT}/ballistica/base/audio/ogg_stream.cc
   ${BA_SRC_ROOT}/ballistica/base/audio/ogg_stream.h
+  ${BA_SRC_ROOT}/ballistica/base/automation/automation.cc
+  ${BA_SRC_ROOT}/ballistica/base/automation/automation.h
   ${BA_SRC_ROOT}/ballistica/base/base.cc
   ${BA_SRC_ROOT}/ballistica/base/base.h
+  ${BA_SRC_ROOT}/ballistica/base/depiction/depiction.cc
+  ${BA_SRC_ROOT}/ballistica/base/depiction/depiction.h
+  ${BA_SRC_ROOT}/ballistica/base/depiction/depiction_kinds.cc
+  ${BA_SRC_ROOT}/ballistica/base/depiction/depiction_kinds.h
   ${BA_SRC_ROOT}/ballistica/base/discord/discord.cc
   ${BA_SRC_ROOT}/ballistica/base/discord/discord.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_channel.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_character.cc
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_character.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_draw_snapshot.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_fuse.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_fuse.h
-  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_fuse_data.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_height_cache.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_height_cache.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_kinds.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_server.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_server.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_shadow.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_shadow.h
-  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_shadow_data.h
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_volume_light.cc
   ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_volume_light.h
-  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_volume_light_data.h
-  ${BA_SRC_ROOT}/ballistica/base/dynamics/collision_cache.cc
-  ${BA_SRC_ROOT}/ballistica/base/dynamics/collision_cache.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_world.cc
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_world.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_world_server.cc
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/bg/bg_dynamics_world_server.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/geom_transform.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/joint_fixed_ef.cc
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/joint_fixed_ef.h
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/terrain_collider.cc
+  ${BA_SRC_ROOT}/ballistica/base/dynamics/terrain_collider.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/component/empty_component.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/component/object_component.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/component/object_component.h
@@ -322,6 +511,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/gl_sys_windows.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/gl_sys_windows.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/mesh/mesh_asset_data_gl.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/gl/mesh/mesh_data_debug_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/mesh/mesh_data_dual_texture_full_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/mesh/mesh_data_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/mesh/mesh_data_object_split_gl.h
@@ -338,6 +528,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/program/program_smoke_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/program/program_sprite_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/render_target_gl.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/gl/render_view_data_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/renderer_gl.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/renderer_gl.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/gl/texture_data_gl.h
@@ -373,6 +564,7 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/mesh_renderer_data.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/nine_patch_mesh.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/nine_patch_mesh.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/rect_outline_mesh.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/sprite_mesh.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/text_mesh.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/mesh/text_mesh.h
@@ -381,23 +573,40 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/render_pass.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/render_target.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/render_target.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/render_view_renderer_data.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/renderer.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/renderer/renderer.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/area_of_interest.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/area_of_interest.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/camera.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/camera.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/debug_texture_view.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/debug_texture_view.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/depth_of_field.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/fixed_camera.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/fixed_camera.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/frame_def.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/frame_def.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/frame_def_view.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/frame_def_view.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/game_camera.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/game_camera.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/graphics_client_context.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/graphics_client_context.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/graphics_settings.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/graphics_settings.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/mesh_viewer.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/mesh_viewer.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/net_graph.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/net_graph.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/render_command_buffer.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/render_view.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/render_view.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/screen_messages.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/support/screen_messages.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/support/shadow_range.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/text/font_big_and_extras_data.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/text/font_glyph_pages_data.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/text/font_page_map_data.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/text/text_graphics.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/text/text_graphics.h
@@ -409,8 +618,9 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/dds.h
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx.cc
   ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx.h
-  ${BA_SRC_ROOT}/ballistica/base/graphics/texture/pvr.cc
-  ${BA_SRC_ROOT}/ballistica/base/graphics/texture/pvr.h
+  ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.cc
+  ${BA_SRC_ROOT}/ballistica/base/graphics/texture/ktx2.h
+  ${BA_SRC_ROOT}/ballistica/base/input/device/feedback_event.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.cc
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device.h
   ${BA_SRC_ROOT}/ballistica/base/input/device/input_device_delegate.cc
@@ -429,16 +639,21 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/input/support/remote_app_server.h
   ${BA_SRC_ROOT}/ballistica/base/logic/logic.cc
   ${BA_SRC_ROOT}/ballistica/base/logic/logic.h
+  ${BA_SRC_ROOT}/ballistica/base/networking/nearby_services.cc
+  ${BA_SRC_ROOT}/ballistica/base/networking/nearby_services.h
   ${BA_SRC_ROOT}/ballistica/base/networking/network_reader.cc
   ${BA_SRC_ROOT}/ballistica/base/networking/network_reader.h
   ${BA_SRC_ROOT}/ballistica/base/networking/network_writer.cc
   ${BA_SRC_ROOT}/ballistica/base/networking/network_writer.h
   ${BA_SRC_ROOT}/ballistica/base/networking/networking.cc
   ${BA_SRC_ROOT}/ballistica/base/networking/networking.h
+  ${BA_SRC_ROOT}/ballistica/base/platform/android/android_message_bus.cc
+  ${BA_SRC_ROOT}/ballistica/base/platform/android/android_message_bus.h
   ${BA_SRC_ROOT}/ballistica/base/python/base_python.cc
   ${BA_SRC_ROOT}/ballistica/base/python/base_python.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_app_timer.cc
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_app_timer.h
+  ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_asset_ref.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_context_call.cc
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_context_call.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_context_ref.cc
@@ -449,6 +664,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_env.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_feature_set_data.cc
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_feature_set_data.h
+  ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_lang_str.cc
+  ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_lang_str.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_simple_sound.cc
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_simple_sound.h
   ${BA_SRC_ROOT}/ballistica/base/python/class/python_class_vec3.cc
@@ -459,6 +676,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_base_2.h
   ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_base_3.cc
   ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_base_3.h
+  ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_nearby.cc
+  ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_nearby.h
   ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_test.cc
   ${BA_SRC_ROOT}/ballistica/base/python/methods/python_methods_test.h
   ${BA_SRC_ROOT}/ballistica/base/python/support/python_context_call.cc
@@ -469,10 +688,18 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/support/app_timer.h
   ${BA_SRC_ROOT}/ballistica/base/support/base_build_switches.cc
   ${BA_SRC_ROOT}/ballistica/base/support/base_build_switches.h
+  ${BA_SRC_ROOT}/ballistica/base/support/character_def.cc
+  ${BA_SRC_ROOT}/ballistica/base/support/character_def.h
   ${BA_SRC_ROOT}/ballistica/base/support/classic_soft.h
   ${BA_SRC_ROOT}/ballistica/base/support/context.cc
   ${BA_SRC_ROOT}/ballistica/base/support/context.h
   ${BA_SRC_ROOT}/ballistica/base/support/display_timer.h
+  ${BA_SRC_ROOT}/ballistica/base/support/lang_str.cc
+  ${BA_SRC_ROOT}/ballistica/base/support/lang_str.h
+  ${BA_SRC_ROOT}/ballistica/base/support/media_block.cc
+  ${BA_SRC_ROOT}/ballistica/base/support/media_block.h
+  ${BA_SRC_ROOT}/ballistica/base/support/name_def.cc
+  ${BA_SRC_ROOT}/ballistica/base/support/name_def.h
   ${BA_SRC_ROOT}/ballistica/base/support/plus_soft.h
   ${BA_SRC_ROOT}/ballistica/base/support/repeater.cc
   ${BA_SRC_ROOT}/ballistica/base/support/repeater.h
@@ -480,6 +707,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/base/support/stdio_console.h
   ${BA_SRC_ROOT}/ballistica/base/ui/dev_console.cc
   ${BA_SRC_ROOT}/ballistica/base/ui/dev_console.h
+  ${BA_SRC_ROOT}/ballistica/base/ui/simple_dialog.cc
+  ${BA_SRC_ROOT}/ballistica/base/ui/simple_dialog.h
   ${BA_SRC_ROOT}/ballistica/base/ui/ui.cc
   ${BA_SRC_ROOT}/ballistica/base/ui/ui.h
   ${BA_SRC_ROOT}/ballistica/base/ui/ui_delegate.h
@@ -509,13 +738,28 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/core/platform/platform.h
   ${BA_SRC_ROOT}/ballistica/core/platform/support/min_sdl.h
   ${BA_SRC_ROOT}/ballistica/core/platform/support/platform_pango.h
+  ${BA_SRC_ROOT}/ballistica/core/platform/support/sdl_message_box.cc
+  ${BA_SRC_ROOT}/ballistica/core/platform/support/sdl_message_box.h
   ${BA_SRC_ROOT}/ballistica/core/platform/windows/platform_windows.cc
   ${BA_SRC_ROOT}/ballistica/core/platform/windows/platform_windows.h
   ${BA_SRC_ROOT}/ballistica/core/python/core_python.cc
   ${BA_SRC_ROOT}/ballistica/core/python/core_python.h
+  ${BA_SRC_ROOT}/ballistica/core/python/pyc_prewarm.cc
+  ${BA_SRC_ROOT}/ballistica/core/python/pyc_prewarm.h
+  ${BA_SRC_ROOT}/ballistica/core/python/pyembed.h
   ${BA_SRC_ROOT}/ballistica/core/support/base_soft.h
   ${BA_SRC_ROOT}/ballistica/core/support/core_config.cc
   ${BA_SRC_ROOT}/ballistica/core/support/core_config.h
+  ${BA_SRC_ROOT}/ballistica/remote/python/methods/python_methods_remote.cc
+  ${BA_SRC_ROOT}/ballistica/remote/python/methods/python_methods_remote.h
+  ${BA_SRC_ROOT}/ballistica/remote/python/remote_python.cc
+  ${BA_SRC_ROOT}/ballistica/remote/python/remote_python.h
+  ${BA_SRC_ROOT}/ballistica/remote/remote.cc
+  ${BA_SRC_ROOT}/ballistica/remote/remote.h
+  ${BA_SRC_ROOT}/ballistica/remote/support/remote_app_mode.cc
+  ${BA_SRC_ROOT}/ballistica/remote/support/remote_app_mode.h
+  ${BA_SRC_ROOT}/ballistica/remote/support/remote_input_device_delegate.cc
+  ${BA_SRC_ROOT}/ballistica/remote/support/remote_input_device_delegate.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/assets/scene_asset.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/assets/scene_asset.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/assets/scene_collision_mesh.cc
@@ -582,6 +826,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/bomb_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/combine_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/combine_node.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/depiction_display_node.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/depiction_display_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/explosion_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/explosion_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/flag_node.cc
@@ -594,6 +840,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/image_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/light_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/light_node.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/local_display_node.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/local_display_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/locator_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/locator_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/math_node.cc
@@ -623,6 +871,9 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/sound_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/spaz_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/spaz_node.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/spaz_physics_tuning.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/spaz_pose.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/node/spaz_pose.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/terrain_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/terrain_node.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/node/text_node.cc
@@ -641,22 +892,27 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_material.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_node.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_node.h
-  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_collision_mesh.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_quat.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_quat.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_collision_mesh.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_data_asset.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_data_asset.h
-  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_mesh.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_depiction.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_depiction.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_mesh.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_sound.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_sound.h
-  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_texture.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_texture.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_timer.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_timer.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_viewer.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_scene_viewer.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_session_data.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_session_data.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_session_player.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_session_player.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_spaz_def.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/python/class/python_class_spaz_def.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/methods/python_methods_assets.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/methods/python_methods_assets.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/python/methods/python_methods_input.cc
@@ -686,6 +942,10 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/host_session.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/huffman.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/huffman.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/local_display_context.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/local_display_context.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/local_scene_context.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/local_scene_context.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/player.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/player.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/player_spec.cc
@@ -694,30 +954,44 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/replay_writer.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_depiction.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_depiction.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_v1_context.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_v1_context.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_v1_input_device_delegate.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_v1_input_device_delegate.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_viewer_context.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/scene_viewer_context.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/session.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/session.h
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/session_stream.cc
   ${BA_SRC_ROOT}/ballistica/scene_v1/support/session_stream.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/spaz_def.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/spaz_def.h
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/zstd_packet_codec.cc
+  ${BA_SRC_ROOT}/ballistica/scene_v1/support/zstd_packet_codec.h
   ${BA_SRC_ROOT}/ballistica/shared/ballistica.cc
   ${BA_SRC_ROOT}/ballistica/shared/ballistica.h
   ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_cmake.h
   ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_common.h
   ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_windows_common.h
+  ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_windows_generic.h
   ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_windows_headless.h
   ${BA_SRC_ROOT}/ballistica/shared/buildconfig/buildconfig_windows_testbuild.h
+  ${BA_SRC_ROOT}/ballistica/shared/foundation/crash_info.cc
+  ${BA_SRC_ROOT}/ballistica/shared/foundation/crash_info.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/event_loop.cc
   ${BA_SRC_ROOT}/ballistica/shared/foundation/event_loop.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/exception.cc
   ${BA_SRC_ROOT}/ballistica/shared/foundation/exception.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/fatal_error.cc
   ${BA_SRC_ROOT}/ballistica/shared/foundation/fatal_error.h
+  ${BA_SRC_ROOT}/ballistica/shared/foundation/fatal_error_report.cc
+  ${BA_SRC_ROOT}/ballistica/shared/foundation/fatal_error_report.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/feature_set_native_component.cc
   ${BA_SRC_ROOT}/ballistica/shared/foundation/feature_set_native_component.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/inline.cc
+  ${BA_SRC_ROOT}/ballistica/shared/foundation/input_types.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/macros.cc
   ${BA_SRC_ROOT}/ballistica/shared/foundation/macros.h
   ${BA_SRC_ROOT}/ballistica/shared/foundation/object.cc
@@ -727,17 +1001,16 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/shared/generic/base64.cc
   ${BA_SRC_ROOT}/ballistica/shared/generic/base64.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/buffer.h
-  ${BA_SRC_ROOT}/ballistica/shared/generic/json.cc
-  ${BA_SRC_ROOT}/ballistica/shared/generic/json.h
+  ${BA_SRC_ROOT}/ballistica/shared/generic/json_facade.cc
+  ${BA_SRC_ROOT}/ballistica/shared/generic/json_facade.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/lambda_runnable.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/native_stack_trace.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/runnable.cc
   ${BA_SRC_ROOT}/ballistica/shared/generic/runnable.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/snapshot.h
+  ${BA_SRC_ROOT}/ballistica/shared/generic/thread_cpu_time.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/timer_list.cc
   ${BA_SRC_ROOT}/ballistica/shared/generic/timer_list.h
-  ${BA_SRC_ROOT}/ballistica/shared/generic/utf8.cc
-  ${BA_SRC_ROOT}/ballistica/shared/generic/utf8.h
   ${BA_SRC_ROOT}/ballistica/shared/generic/utils.cc
   ${BA_SRC_ROOT}/ballistica/shared/generic/utils.h
   ${BA_SRC_ROOT}/ballistica/shared/math/lerp.h
@@ -766,6 +1039,14 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/shared/python/python_object_set.h
   ${BA_SRC_ROOT}/ballistica/shared/python/python_ref.cc
   ${BA_SRC_ROOT}/ballistica/shared/python/python_ref.h
+  ${BA_SRC_ROOT}/ballistica/squads/python/methods/python_methods_squads.cc
+  ${BA_SRC_ROOT}/ballistica/squads/python/methods/python_methods_squads.h
+  ${BA_SRC_ROOT}/ballistica/squads/python/squads_python.cc
+  ${BA_SRC_ROOT}/ballistica/squads/python/squads_python.h
+  ${BA_SRC_ROOT}/ballistica/squads/squads.cc
+  ${BA_SRC_ROOT}/ballistica/squads/squads.h
+  ${BA_SRC_ROOT}/ballistica/squads/support/squads_app_mode.cc
+  ${BA_SRC_ROOT}/ballistica/squads/support/squads_app_mode.h
   ${BA_SRC_ROOT}/ballistica/template_fs/python/class/python_class_hello.cc
   ${BA_SRC_ROOT}/ballistica/template_fs/python/class/python_class_hello.h
   ${BA_SRC_ROOT}/ballistica/template_fs/python/methods/python_methods_template_fs.cc
@@ -774,18 +1055,24 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/template_fs/python/template_fs_python.h
   ${BA_SRC_ROOT}/ballistica/template_fs/template_fs.cc
   ${BA_SRC_ROOT}/ballistica/template_fs/template_fs.h
-  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_mesh.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_mesh_viewer.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_mesh_viewer.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_mesh.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_sound.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_sound.h
-  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_texture.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_ui_texture.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_viewer_source.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_viewer_source.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_widget.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/class/python_class_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/methods/python_methods_ui_v1.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/methods/python_methods_ui_v1.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/ui_v1_python.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/python/ui_v1_python.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/support/viewer_depiction.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/support/viewer_depiction.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/support/viewer_source.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/support/viewer_source.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/ui_v1.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/ui_v1.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/button_widget.cc
@@ -796,6 +1083,12 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/column_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/container_widget.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/container_widget.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/debug_rect_widget.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/debug_rect_widget.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/depiction_slot.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/depiction_slot.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/fading_scroll_thumb.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/fading_scroll_thumb.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/h_scroll_widget.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/h_scroll_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/image_widget.cc
@@ -806,6 +1099,8 @@ set(BALLISTICA_SOURCES
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/row_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/scroll_widget.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/scroll_widget.h
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/slider_widget.cc
+  ${BA_SRC_ROOT}/ballistica/ui_v1/widget/slider_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/spinner_widget.cc
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/spinner_widget.h
   ${BA_SRC_ROOT}/ballistica/ui_v1/widget/stack_widget.cc
@@ -820,50 +1115,105 @@ set(BALLISTICA_SOURCES
 # BallisticaKit monolithic binary.
 add_executable(ballisticakitbin ${BALLISTICA_SOURCES})
 
-#================== Discord Platform SDK ==================
+# ================== Discord Social SDK ==================
+# Opt-in integration. The SDK is not redistributable, so it must be placed
+# at build/discord_social_sdk/ before configuring with -DDISCORD=ON.
+# Internally, `make discord-social-sdk` fetches it; public builds need to
+# download it manually from https://discord.com/developers/social-sdk.
 if(DISCORD)
-  set(DISCORD_SDK_ROOT "${CMAKE_SOURCE_DIR}/../src/external/discord_social_sdk")
+  set(DISCORD_SDK_ROOT "${CMAKE_SOURCE_DIR}/../build/discord_social_sdk")
   set(DISCORD_SDK_INCLUDE_DIR "${DISCORD_SDK_ROOT}/include")
   set(DISCORD_SDK_LIB_DIR "${DISCORD_SDK_ROOT}/lib/release")
   set(DISCORD_SDK_BIN_DIR "${DISCORD_SDK_ROOT}/bin/release")
 
-  # Include Discord SDK headers.
-  include_directories(${DISCORD_SDK_INCLUDE_DIR})
+  if(NOT EXISTS "${DISCORD_SDK_INCLUDE_DIR}/discordpp.h")
+    message(FATAL_ERROR
+      "Discord SDK not found at ${DISCORD_SDK_ROOT}. "
+      "Internal builds: run 'make discord-social-sdk'. "
+      "Public builds: download the SDK from Discord and unpack it there.")
+  endif()
 
-  # Platform-specific Social SDK library paths
+  # The Discord SDK only ships certain platform/arch combinations.
+  # Determine whether a compatible library exists; if not, warn and
+  # continue without Discord. This lets -DDISCORD=ON mean "enable if
+  # available" so -ex build targets work across all platforms without
+  # per-arch cmake flags.
+  set(_DISCORD_SUPPORTED ON)
+
   if(WIN32)
     set(DISCORD_LIB_PATH "${DISCORD_SDK_LIB_DIR}/discord_partner_sdk.lib")
     set(DISCORD_SHARED_LIB "${DISCORD_SDK_BIN_DIR}/discord_partner_sdk.dll")
   elseif(APPLE)
     set(DISCORD_LIB_PATH "${DISCORD_SDK_LIB_DIR}/libdiscord_partner_sdk.dylib")
     set(DISCORD_SHARED_LIB "${DISCORD_SDK_LIB_DIR}/libdiscord_partner_sdk.dylib")
-  else()  # Linux
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
     set(DISCORD_LIB_PATH "${DISCORD_SDK_LIB_DIR}/libdiscord_partner_sdk.so")
     set(DISCORD_SHARED_LIB "${DISCORD_SDK_LIB_DIR}/libdiscord_partner_sdk.so")
-  endif()
-  
-  # Need to link to this instead.
-  # Copy the Discord shared library to the output directory.
-  add_custom_command(TARGET ballisticakitbin
-    POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${DISCORD_SHARED_LIB}"
-    $<TARGET_FILE_DIR:ballisticakitbin>)
-  
-  target_include_directories(ba_deps INTERFACE ${DISCORD_SDK_INCLUDE_DIR})
-  target_link_libraries(ba_deps INTERFACE ${DISCORD_LIB_PATH})
-endif()  # DISCORD
-# ==============================================================
-
-
-# ============= STATIC BUILD LINKING CONFIGURATION =============
-if(STATIC_BUILD)
-  if(MSVC)
-    add_link_options(/SUBSYSTEM:CONSOLE)
   else()
-    add_link_options(-static-libgcc -static-libstdc++)
+    # The SDK's Linux .so is x86-64 only; no ARM64 or other arch variant.
+    set(_DISCORD_SUPPORTED OFF)
   endif()
-  message(STATUS "Static build: C++ runtime linked statically")
+
+  if(NOT _DISCORD_SUPPORTED OR NOT EXISTS "${DISCORD_LIB_PATH}")
+    message(WARNING
+      "Discord SDK requested but no library available for this"
+      " platform/arch (${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR})."
+      " Continuing without Discord.")
+    set(DISCORD OFF)
+  else()
+    target_compile_definitions(ballisticakitbin PRIVATE BA_ENABLE_DISCORD=1)
+    target_include_directories(ballisticakitbin PRIVATE ${DISCORD_SDK_INCLUDE_DIR})
+    target_link_libraries(ballisticakitbin PRIVATE ${DISCORD_LIB_PATH})
+
+    # Copy the shared library next to the binary so it is found at runtime.
+    add_custom_command(TARGET ballisticakitbin POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${DISCORD_SHARED_LIB}" $<TARGET_FILE_DIR:ballisticakitbin>)
+
+    # On macOS, add an rpath entry so the binary finds the dylib sitting
+    # next to it regardless of install location.
+    if(APPLE)
+      set_target_properties(ballisticakitbin PROPERTIES
+        BUILD_RPATH "@executable_path"
+        INSTALL_RPATH "@executable_path")
+    elseif(UNIX)
+      set_target_properties(ballisticakitbin PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN")
+    endif()
+  endif()
+endif()
+# ========================================================
+
+
+# ============= ANGLE DYLIB STAGING (macOS) =============
+# When building against ANGLE, copy the bare dylibs (see the backend
+# selection above) next to the binary (where @executable_path resolves -- dev
+# builds symlink the staged binary back to this build dir) and ensure the
+# rpath, mirroring the Discord staging above. SDL is pointed at libEGL.dylib
+# explicitly at GL-context-creation time and finds libGLESv2.dylib beside it.
+if(_BA_USE_ANGLE)
+  add_custom_command(TARGET ballisticakitbin POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${_BA_ANGLE_GLES}" "${_BA_ANGLE_EGL}"
+      $<TARGET_FILE_DIR:ballisticakitbin>)
+  set_target_properties(ballisticakitbin PROPERTIES
+    BUILD_RPATH "@executable_path"
+    INSTALL_RPATH "@executable_path")
+endif()
+# ======================================================
+
+
+# ============= PORTABLE BUILD LINKING CONFIGURATION =============
+# Static C++ runtime (the SDK's gcc-14 runtime is newer than what the
+# Steam Runtime or older distros ship), and look beside the binary for
+# any shared libs we bundle there (SDL3 in downloads-page packages).
+if(PORTABLE)
+  target_link_options(ballisticakitbin PRIVATE
+    -static-libgcc -static-libstdc++)
+  set_target_properties(ballisticakitbin PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN")
 endif()
 # ==============================================================
 

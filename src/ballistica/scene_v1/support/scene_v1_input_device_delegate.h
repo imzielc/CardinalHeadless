@@ -53,8 +53,28 @@ class SceneV1InputDeviceDelegate : public base::InputDeviceDelegate {
   /// Returns player-profiles dict if available; otherwise nullptr.
   virtual auto GetPlayerProfiles() const -> PyObject*;
 
+  /// Returns the classic-inventory purchase legacy-ids list
+  /// provided by the master server for the account using this
+  /// device, or ``nullptr`` / ``Py_None`` when unknown (non-v2-auth
+  /// connection, older master-server version, or no classic
+  /// inventory record). Python callers should treat all "absent"
+  /// cases as ``None`` — see the ``get_classic_purchases()``
+  /// binding.
+  virtual auto GetClassicPurchases() const -> PyObject*;
+
+  /// Returns the list of cloud-composed character json strings (the
+  /// account's cloud profiles) provided by the master server for the
+  /// account using this device, or ``nullptr`` / ``Py_None`` when
+  /// unknown (non-v2-auth connection, older master). See the
+  /// ``get_cloud_characters()`` binding.
+  virtual auto GetCloudCharacters() const -> PyObject*;
+
   // FIXME: redundant.
   virtual auto IsRemoteClient() const -> bool;
+
+  /// Whether this is a remote client that joined with v2 auth (so the
+  /// master server has verified its account). False for local devices.
+  virtual auto IsV2Authed() const -> bool;
 
   static void ResetRandomNames();
 

@@ -5,22 +5,56 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ballistica/base/app_mode/app_mode.h"
 #include "ballistica/base/input/support/remote_app_server.h"
 #include "ballistica/base/logic/logic.h"
+#include "ballistica/base/networking/nearby_services.h"
+#include "ballistica/base/networking/network_writer.h"
 #include "ballistica/core/logging/logging.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/core/platform/platform.h"
 #include "ballistica/shared/foundation/event_loop.h"
-#include "ballistica/shared/generic/json.h"
+#include "ballistica/shared/generic/json_facade.h"
 #include "ballistica/shared/math/vector3f.h"
 #include "ballistica/shared/networking/sockaddr.h"
 
 namespace ballistica::base {
 
 NetworkReader::NetworkReader() = default;
+
+auto NetworkReader::ShouldAnswerGameQuery_() -> bool {
+  // Game queries arrive from anyone who can reach our port, and each one
+  // we answer queues a reply on the network-writer thread. A flood of them
+  // (a misbehaving peer, or spoofed queries using us as a reflector) used
+  // to outrun the writer until its queue overflowed and killed the app
+  // (Crashlytics f90b6e83, 1.8.4: 'ThreadMessage list > 10000 in thread:
+  // networkwrite'). Replies are fire-and-forget, so dropping excess ones is
+  // safe; askers just retry or miss us for a moment.
+  auto now = std::chrono::steady_clock::now();
+  if (now - game_query_window_start_ >= std::chrono::seconds(1)) {
+    game_query_window_start_ = now;
+    game_query_window_count_ = 0;
+  }
+  if (game_query_window_count_ >= kMaxGameQueryRepliesPerSecond) {
+    BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
+                "Game-query rate limit hit; dropping excess queries.");
+    return false;
+  }
+
+  // Also back off whenever the writer is already backed up, whatever the
+  // cause; adding to its queue then only brings the overflow closer.
+  auto* writer_loop = g_base->network_writer->event_loop();
+  if (writer_loop && !writer_loop->CheckPushSafety()) {
+    BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
+                "Network writer is backed up; dropping game queries.");
+    return false;
+  }
+  ++game_query_window_count_;
+  return true;
+}
 
 void NetworkReader::SetPort(int port) {
   assert(g_core->InMainThread());
@@ -45,6 +79,7 @@ void NetworkReader::OnAppSuspend() {
   if (port4_ != -1) {
     PokeSelf_();
   }
+  UpdatePlatformListeningState_();
 }
 
 void NetworkReader::OnAppUnsuspend() {
@@ -58,6 +93,86 @@ void NetworkReader::OnAppUnsuspend() {
 
   // Poke our thread so it can go on its way.
   paused_cv_.notify_all();
+  UpdatePlatformListeningState_();
+}
+
+void NetworkReader::SetWantedFeatures(bool classic_networking,
+                                      bool remote_app_server) {
+  assert(g_core->InMainThread());
+  bool was_listening;
+  bool now_listening;
+  {
+    std::scoped_lock<std::mutex> lock(paused_mutex_);
+    was_listening = ShouldListen_();
+
+    // Losing the remote server drops its clients (their controllers go
+    // away), whether or not our sockets stay up for classic.
+    if (remote_wanted_ && !remote_app_server) {
+      remote_drop_pending_ = true;
+    }
+    classic_wanted_ = classic_networking;
+    remote_wanted_ = remote_app_server;
+    now_listening = ShouldListen_();
+  }
+
+  // Wake our thread: to open sockets, to close them (a poke breaks it
+  // out of its wait for packets), or to process a remote-client drop.
+  paused_cv_.notify_all();
+  if (port4_ != -1 && (was_listening || remote_drop_pending_)) {
+    PokeSelf_();
+  }
+  if (now_listening != was_listening) {
+    g_core->logging->Log(LogName::kBaNetworking, LogLevel::kDebug, [=] {
+      return std::string("NetworkReader: ")
+             + (now_listening ? "listening" : "no longer listening")
+             + " (classic-networking=" + (classic_networking ? "true" : "false")
+             + ", remote-app-server=" + (remote_app_server ? "true" : "false")
+             + ").";
+    });
+  }
+  UpdatePlatformListeningState_();
+
+  // Sockets that stay open may now serve something different.
+  UpdateAdvertising_();
+}
+
+void NetworkReader::UpdateAdvertising_() {
+  int port{};
+  {
+    std::scoped_lock lock(sd_mutex_);
+    port = (sd4_ != -1 && ShouldListen_()) ? port4_ : 0;
+  }
+  NearbyServices::Get().SetAdvertised(port, classic_wanted_, remote_wanted_);
+}
+
+void NetworkReader::UpdatePlatformListeningState_() {
+  assert(g_core->InMainThread());
+  auto no_udp_env_var = g_core->platform->GetEnv("BA_NO_UDP");
+  bool listening =
+      ShouldListen_() && !(no_udp_env_var && *no_udp_env_var == "1");
+  if (listening != platform_listening_) {
+    platform_listening_ = listening;
+    g_core->platform->SetLocalNetworkListening(listening);
+  }
+}
+
+void NetworkReader::ProcessPendingRemoteDrop_() {
+  if (remote_drop_pending_.exchange(false) && remote_server_) {
+    remote_server_->DropAllClients();
+  }
+}
+
+void NetworkReader::CloseSockets_() {
+  // This needs to be locked during any sd changes/writes.
+  std::scoped_lock lock(sd_mutex_);
+  if (sd4_ != -1) {
+    g_core->platform->CloseSocket(sd4_);
+    sd4_ = -1;
+  }
+  if (sd6_ != -1) {
+    g_core->platform->CloseSocket(sd6_);
+    sd6_ = -1;
+  }
 }
 
 void NetworkReader::PokeSelf_() {
@@ -87,9 +202,11 @@ void NetworkReader::PokeSelf_() {
       ssize_t sresult =
           sendto(sd, b, 1, 0, (struct sockaddr*)(&t_addr), sizeof(t_addr));
       if (sresult == -1) {
-        g_core->logging->Log(LogName::kBaNetworking, LogLevel::kError,
-                             "Error on poke socket send: "
-                                 + g_core->platform->GetSocketErrorString());
+        // Seen in the field as 'Operation not permitted' (restricted
+        // network states); it recurs, so once per run is enough.
+        BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
+                    "Error on poke socket send: "
+                        + g_core->platform->GetSocketErrorString());
       }
     }
     g_core->platform->CloseSocket(sd);
@@ -185,22 +302,33 @@ void NetworkReader::DoSelect_(bool* can_read_4, bool* can_read_6) {
 }
 
 auto NetworkReader::RunThread_() -> int {
-  g_core->platform->SetCurrentThreadName("ballistica network-read");
+  // (Also sets the OS-level thread name.)
+  g_core->RegisterThread("network-read");
 
-  if (!g_core->HeadlessMode()) {
+  // Headless builds normally have no use for remote-app controllers.
+  bool want_remote_server{!g_core->HeadlessMode()};
+  if (want_remote_server) {
     remote_server_ = std::make_unique<RemoteAppServer>();
   }
 
   // Do this whole thing in a loop. If we get put to sleep we just start
   // over.
   while (true) {
-    // Sleep until we're unpaused.
-    if (paused_) {
+    // Sleep until we should be listening (unsuspended, with an app-mode
+    // wanting our sockets), handling any remote-client drops requested
+    // while we wait.
+    while (true) {
+      ProcessPendingRemoteDrop_();
       std::unique_lock<std::mutex> lock(paused_mutex_);
-      paused_cv_.wait(lock, [this] { return (!paused_); });
+      if (ShouldListen_()) {
+        break;
+      }
+      paused_cv_.wait(
+          lock, [this] { return ShouldListen_() || remote_drop_pending_; });
     }
 
     OpenSockets_();
+    UpdateAdvertising_();
 
     // Now just listen and forward messages along.
     char buffer[10000];
@@ -210,6 +338,13 @@ auto NetworkReader::RunThread_() -> int {
 
       bool can_read_4{};
       bool can_read_6{};
+
+      // Nothing to wait on if we have no sockets (UDP disabled via
+      // BA_NO_UDP, or the opens failed); head back out to the
+      // sleep-and-retry below.
+      if (sd4_ == -1 && sd6_ == -1) {
+        break;
+      }
 
       // A bit of history here: Had been using select() to wait for input
       // here, but recently I've started seeing newer versions of android
@@ -252,6 +387,22 @@ auto NetworkReader::RunThread_() -> int {
                       "NetworkReader Recv got length 0; this shouldn't "
                       "happen");
         } else if (rresult == -1) {
+          // Errors that belong to one packet (or none) rather than the
+          // socket: skip them and keep listening. (Reopening the sockets
+          // drops traffic for a second and, via the re-advertise, can
+          // pile up renamed DNS-SD registrations on some OSes.)
+          int err = g_core->platform->GetSocketError();
+          if (err == EWOULDBLOCK || err == EAGAIN || err == EINTR
+              || err == ECONNRESET || err == ENETRESET || err == ECONNREFUSED
+              || err == EMSGSIZE) {
+            continue;
+          }
+          auto err_str = g_core->platform->GetSocketErrorString();
+          g_core->logging->Log(LogName::kBaNetworking, LogLevel::kDebug, [=] {
+            return "NetworkReader: receive failed (" + err_str
+                   + "); reopening sockets.";
+          });
+
           // This needs to be locked during any sd changes/writes.
           std::scoped_lock lock(sd_mutex_);
 
@@ -267,20 +418,29 @@ auto NetworkReader::RunThread_() -> int {
         } else {
           assert(from_size >= 0);
           auto rresult2{static_cast<size_t>(rresult)};
-          // If we get *any* data while paused, kill both our sockets (we
-          // ping ourself for this purpose).
-          if (paused_) {
-            // This needs to be locked during any sd changes/writes.
-            std::scoped_lock lock(sd_mutex_);
-            if (sd4_ != -1) {
-              g_core->platform->CloseSocket(sd4_);
-              sd4_ = -1;
-            }
-            if (sd6_ != -1) {
-              g_core->platform->CloseSocket(sd6_);
-              sd6_ = -1;
-            }
+          // Any remote-client drop requested by an app-mode switch (we
+          // get poked for this purpose).
+          ProcessPendingRemoteDrop_();
+
+          // If we get *any* data while we shouldn't be listening
+          // (suspended, or no app-mode wants us), kill both our sockets
+          // (we ping ourself for this purpose).
+          if (!ShouldListen_()) {
+            CloseSockets_();
             break;
+          }
+
+          // Only serve the packet types the current app-mode wants;
+          // anything else is dropped as if we weren't here.
+          auto packet_type = static_cast<uint8_t>(buffer[0]);
+          bool is_remote_packet =
+              (packet_type >= BA_PACKET_REMOTE_PING
+               && packet_type <= BA_PACKET_REMOTE_STATE2)
+              || packet_type == BA_PACKET_REMOTE_GAME_QUERY_V2
+              || packet_type == BA_PACKET_REMOTE_GAME_RESPONSE_V2;
+          if (packet_type != BA_PACKET_POKE
+              && !(is_remote_packet ? remote_wanted_ : classic_wanted_)) {
+            continue;
           }
           switch (buffer[0]) {
             case BA_PACKET_POKE:
@@ -315,12 +475,18 @@ auto NetworkReader::RunThread_() -> int {
             }
             case BA_PACKET_JSON_PONG: {
               if (rresult2 > 1) {
-                std::vector<char> s_buffer(rresult2);
-                memcpy(s_buffer.data(), buffer + 1, rresult2 - 1);
-                s_buffer[rresult2 - 1] = 0;  // terminate string
-                cJSON* data = cJSON_Parse(s_buffer.data());
-                if (data != nullptr) {
-                  cJSON_Delete(data);
+                // Validate the payload (nothing currently uses the parsed
+                // contents). Log-once only; these arrive from the open
+                // internet, so per-packet logging would be a spam vector.
+                auto doc = JsonDoc::Parse(
+                    std::string_view(reinterpret_cast<const char*>(buffer + 1),
+                                     static_cast<size_t>(rresult2 - 1)));
+                if (!doc.has_value()) {
+                  BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
+                              "Got malformed json-pong packet ("
+                                  + doc.error().message + " at byte offset "
+                                  + std::to_string(doc.error().byte_offset)
+                                  + ").");
                 }
               }
               break;
@@ -336,6 +502,8 @@ auto NetworkReader::RunThread_() -> int {
             case BA_PACKET_REMOTE_DISCONNECT_ACK:
             case BA_PACKET_REMOTE_GAME_QUERY:
             case BA_PACKET_REMOTE_GAME_RESPONSE:
+            case BA_PACKET_REMOTE_GAME_QUERY_V2:
+            case BA_PACKET_REMOTE_GAME_RESPONSE_V2:
               // These packets are associated with the remote app; let the
               // remote-server handle them.
               if (remote_server_) {
@@ -366,8 +534,12 @@ auto NetworkReader::RunThread_() -> int {
               break;
             }
 
-            case BA_PACKET_HOST_QUERY: {
-              g_base->app_mode()->HandleGameQuery(buffer, rresult2, &from);
+            case BA_PACKET_HOST_QUERY:
+            case BA_PACKET_HOST_QUERY_V2:
+            case BA_PACKET_HOST_REQUIREMENTS_QUERY: {
+              if (ShouldAnswerGameQuery_()) {
+                g_base->app_mode()->HandleGameQuery(buffer, rresult2, &from);
+              }
               break;
             }
 
@@ -382,6 +554,9 @@ auto NetworkReader::RunThread_() -> int {
         break;
       }
     }
+
+    // Our sockets are gone; stop advertising them.
+    UpdateAdvertising_();
 
     // Sleep for a moment to keep us from running wild if we're unable to block.
     core::Platform::SleepMillisecs(1000);
@@ -411,17 +586,43 @@ void NetworkReader::OpenSockets_() {
   // This needs to be locked during any socket-descriptor changes/writes.
   std::scoped_lock lock(sd_mutex_);
 
+  // Opt out of engine UDP entirely. sd4_/sd6_ stay -1, so nothing is
+  // received *or sent* (SendTo() drops everything): no joining or
+  // hosting games, no LAN discovery, no remote app. For test processes
+  // that only use the cloud (TCP/HTTP) -- and that must open no socket
+  // at all, as under a sandbox denying non-loopback binds. Test runs
+  // that just want to avoid port conflicts should use BA_UDP_PORT=0
+  // instead (an ephemeral port; UDP still works). Different from
+  // BA_BIND_LOOPBACK_ONLY, which still opens sockets bound to
+  // 127.0.0.1.
+  auto no_udp_env_var = g_core->platform->GetEnv("BA_NO_UDP");
+  if (no_udp_env_var && *no_udp_env_var == "1") {
+    // (Once: our thread comes back through here every second.)
+    BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kInfo,
+                "BA_NO_UDP set; opening no UDP sockets.");
+    return;
+  }
+
   int result;
   int print_port_unavailable = false;
   int initial_requested_port = port4_;
 
-  // If we're headless then we die if our requested port(s) are unavailable;
-  // we're useless otherwise. But we now allow overriding this behavior via
-  // env var for cases where we use headless builds for data crunching.
-  auto suppress_env_var =
-      g_core->platform->GetEnv("BA_SUPPRESS_HEADLESS_PORT_IN_USE_ERROR");
-  auto suppress_headless_port_in_use_error =
-      (suppress_env_var && *suppress_env_var == "1");
+  // If we're headless then we die if our requested port(s) are
+  // unavailable; we're useless otherwise. An ephemeral request (port 0;
+  // see BA_UDP_PORT) has no particular port to insist on, so it never
+  // dies over one. (Headless runs that need no UDP at all -- data
+  // crunching and the like -- should set BA_NO_UDP.)
+  auto die_if_port_unavailable = g_core->HeadlessMode() && port4_ != 0;
+
+  // Bind UDP sockets to loopback instead of INADDR_ANY/in6addr_any
+  // when requested. Intended for sandboxed test runs where binds on
+  // non-loopback interfaces are denied; breaks anything needing
+  // inbound UDP from other machines (LAN games, direct-peer hosting,
+  // and receiving game-state from remote game servers as a client).
+  auto loopback_only_env_var =
+      g_core->platform->GetEnv("BA_BIND_LOOPBACK_ONLY");
+  auto bind_loopback_only =
+      (loopback_only_env_var && *loopback_only_env_var == "1");
 
   sd4_ = socket(AF_INET, SOCK_DGRAM, 0);
   if (sd4_ < 0) {
@@ -430,18 +631,20 @@ void NetworkReader::OpenSockets_() {
                              + g_core->platform->GetSocketErrorString());
   } else {
     g_core->platform->SetSocketNonBlocking(sd4_);
+    g_core->platform->ConfigureUDPSocket(sd4_);
 
     // Bind to local server port.
     struct sockaddr_in serv_addr{};
     serv_addr.sin_family = AF_INET;
-    serv_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    serv_addr.sin_addr.s_addr =
+        htonl(bind_loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
 
     // Try our requested port for v4, then go with any available if that
     // doesn't work.
     serv_addr.sin_port = htons(port4_);  // NOLINT
     result = ::bind(sd4_, (struct sockaddr*)&serv_addr, sizeof(serv_addr));
     if (result != 0) {
-      if (g_core->HeadlessMode() && !suppress_headless_port_in_use_error) {
+      if (die_if_port_unavailable) {
         FatalError("Unable to bind to requested udp port "
                    + std::to_string(port4_) + " (ipv4)");
       }
@@ -494,15 +697,16 @@ void NetworkReader::OpenSockets_() {
     }
 
     g_core->platform->SetSocketNonBlocking(sd6_);
+    g_core->platform->ConfigureUDPSocket(sd6_);
     struct sockaddr_in6 serv_addr{};
     memset(&serv_addr, 0, sizeof(serv_addr));
     serv_addr.sin6_family = AF_INET6;
     serv_addr.sin6_port = htons(port6_);  // NOLINT
-    serv_addr.sin6_addr = in6addr_any;
+    serv_addr.sin6_addr = bind_loopback_only ? in6addr_loopback : in6addr_any;
     result = ::bind(sd6_, (struct sockaddr*)&serv_addr, sizeof(serv_addr));
 
     if (result != 0) {
-      if (g_core->HeadlessMode() && !suppress_headless_port_in_use_error) {
+      if (die_if_port_unavailable) {
         FatalError("Unable to bind to requested udp port "
                    + std::to_string(port6_) + " (ipv6)");
       }

@@ -23,7 +23,12 @@ class ClientInputDeviceDelegate : public SceneV1InputDeviceDelegate {
   auto GetAccountName(bool full) const -> std::string override;
   // Return player-profiles dict if available; otherwise nullptr.
   auto GetPlayerProfiles() const -> PyObject* override;
+  // Return classic-purchases list if available; otherwise nullptr.
+  auto GetClassicPurchases() const -> PyObject* override;
+  // Return cloud-composed character json list if available; else nullptr.
+  auto GetCloudCharacters() const -> PyObject* override;
   auto IsRemoteClient() const -> bool override;
+  auto IsV2Authed() const -> bool override;
 
  private:
   Object::WeakRef<ConnectionToClient> connection_to_client_;

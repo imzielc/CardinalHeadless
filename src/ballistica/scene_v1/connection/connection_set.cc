@@ -4,12 +4,17 @@
 
 #include <Python.h>
 
+#include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/networking/network_writer.h"
+#include "ballistica/base/support/lang_str.h"
 #include "ballistica/classic/support/classic_app_mode.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/scene_v1/connection/connection_to_client_udp.h"
@@ -80,15 +85,6 @@ auto ConnectionSet::GetConnectedClientCount() const -> int {
   return count;
 }
 
-auto ConnectionSet::GetClientIP(int client_id) -> std::string {
-  assert(g_base->InLogicThread());
-  auto i = connections_to_clients_.find(client_id);
-  if (i != connections_to_clients_.end() && i->second.exists()) {
-    return i->second->GetIPAddress();
-  }
-  return "";
-}
-
 void ConnectionSet::SendChatMessage(const std::string& message,
                                     const std::vector<int>* clients,
                                     const std::string* sender_override) {
@@ -125,32 +121,26 @@ void ConnectionSet::SendChatMessage(const std::string& message,
       // (not that it really matters; chat messages are tiny overall)
       our_spec_string = PlayerSpec::GetAccountPlayerSpec().GetSpecString();
     } else {
-      // As a host we want to do the equivalent of
-      // ConnectionToClient::GetCombinedSpec() except for local connections (so
-      // send our name as the combination of local players if possible). Look
-      // for players coming from this client-connection; if we find any, make a
-      // spec out of their name(s).
-      std::string p_name_combined;
+      // As a host we go by the same rule as
+      // ConnectionToClient::GetCombinedSpec(), for our local players: our
+      // one player's name if we have exactly one, else our account (the
+      // name the party list shows for us).
+      std::string only_name;
+      int count{};
       if (auto* hs =
               dynamic_cast<HostSession*>(appmode->GetForegroundSession())) {
         for (auto&& p : hs->players()) {
           auto* delegate = p->input_device_delegate();
-          if (p->accepted() && p->name_is_real() && delegate != nullptr
-              && !delegate->IsRemoteClient()) {
-            if (!p_name_combined.empty()) {
-              p_name_combined += "/";
-            }
-            p_name_combined += p->GetName();
+          if (p->accepted() && p->name_is_real() && !p->GetName().empty()
+              && delegate != nullptr && !delegate->IsRemoteClient()) {
+            count++;
+            only_name = p->GetName();
           }
         }
       }
-      if (p_name_combined.size() > classic::kMaxPartyNameCombinedSize) {
-        p_name_combined.resize(classic::kMaxPartyNameCombinedSize);
-        p_name_combined += "...";
-      }
-      if (!p_name_combined.empty()) {
+      if (count == 1) {
         our_spec_string =
-            PlayerSpec::GetDummyPlayerSpec(p_name_combined).GetSpecString();
+            PlayerSpec::GetDummyPlayerSpec(only_name).GetSpecString();
       } else {
         our_spec_string = PlayerSpec::GetAccountPlayerSpec().GetSpecString();
       }
@@ -244,24 +234,38 @@ void ConnectionSet::Shutdown() {
   }
 }
 
+auto ConnectionSet::LangStrWireTagged(
+    const std::shared_ptr<const base::LangStr>& val) -> std::string {
+  assert(val != nullptr);
+  auto resource = val->ToResourceJson();
+  if (resource.has_value()) {
+    return std::string(1, kLangStrWireTagLangStr) + *resource;
+  }
+  BA_LOG_ONCE(LogName::kBaNetworking, LogLevel::kWarning,
+              "Can't serialize LangStr for message wire (" + resource.error()
+                  + "); sending evaluated text.");
+  return std::string(1, kLangStrWireTagLiteral) + val->Evaluate();
+}
+
 void ConnectionSet::SendScreenMessageToClients(const std::string& s, float r,
-                                               float g, float b) {
+                                               float g, float b,
+                                               const std::string& tagged) {
   for (auto&& i : connections_to_clients_) {
     if (i.second.exists() && i.second->can_communicate()) {
-      i.second->SendScreenMessage(s, r, g, b);
+      i.second->SendScreenMessage(s, r, g, b, tagged);
     }
   }
 }
 
 void ConnectionSet::SendScreenMessageToSpecificClients(
     const std::string& s, float r, float g, float b,
-    const std::vector<int>& clients) {
+    const std::vector<int>& clients, const std::string& tagged) {
   for (auto&& i : connections_to_clients_) {
     if (i.second.exists() && i.second->can_communicate()) {
       // Only send if this client is in our list.
       for (auto c : clients) {
         if (c == i.second->id()) {
-          i.second->SendScreenMessage(s, r, g, b);
+          i.second->SendScreenMessage(s, r, g, b, tagged);
           break;
         }
       }
@@ -278,8 +282,9 @@ void ConnectionSet::SendScreenMessageToSpecificClients(
 }
 
 void ConnectionSet::SendScreenMessageToAll(const std::string& s, float r,
-                                           float g, float b) {
-  SendScreenMessageToClients(s, r, g, b);
+                                           float g, float b,
+                                           const std::string& tagged) {
+  SendScreenMessageToClients(s, r, g, b, tagged);
   g_base->ScreenMessage(s, {r, g, b});
 }
 
@@ -396,18 +401,24 @@ void ConnectionSet::PushDisconnectedFromHostCall() {
 }
 
 void ConnectionSet::PushHostConnectedUDPCall(const SockAddr& addr,
-                                             bool print_connect_progress) {
-  g_base->logic->event_loop()->PushCall([this, addr, print_connect_progress] {
-    // Attempt to disconnect any clients we have, turn off public-party
-    // advertising, etc.
-    if (auto* appmode = classic::ClassicAppMode::GetActiveOrWarn()) {
-      appmode->CleanUpBeforeConnectingToHost();
-    }
-    print_udp_connect_progress_ = print_connect_progress;
-    connection_to_host_ = Object::New<ConnectionToHostUDP>(addr);
-    has_connection_to_host_ = true;
-    printed_host_disconnect_ = false;
-  });
+                                             bool print_connect_progress,
+                                             const std::string& password,
+                                             bool prepped) {
+  g_base->logic->event_loop()->PushCall(
+      [this, addr, print_connect_progress, password, prepped] {
+        // Attempt to disconnect any clients we have, turn off public-party
+        // advertising, etc.
+        if (auto* appmode = classic::ClassicAppMode::GetActiveOrWarn()) {
+          appmode->CleanUpBeforeConnectingToHost();
+        }
+        print_udp_connect_progress_ = print_connect_progress;
+        auto connection = Object::New<ConnectionToHostUDP>(addr);
+        connection->set_join_password(password);
+        connection->set_prepped(prepped);
+        connection_to_host_ = connection;
+        has_connection_to_host_ = true;
+        printed_host_disconnect_ = false;
+      });
 }
 
 void ConnectionSet::PushDisconnectFromHostCall() {
@@ -445,7 +456,13 @@ void ConnectionSet::ForceDisconnectClients() {
       client->RequestDisconnect();
     }
   }
+  // Empty our list *before* the connections die. A dying connection
+  // removes its players, which updates the game roster, which walks
+  // this list; clearing the map in place would let that walk hit
+  // half-destroyed entries.
+  auto dying = std::move(connections_to_clients_);
   connections_to_clients_.clear();
+  dying.clear();
 }
 
 // Called for low level packets coming in pertaining to udp
@@ -467,6 +484,14 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
         // accepted; hooray!
         ConnectionToHostUDP* hc = GetConnectionToHostUDP();
         if (hc && hc->request_id() == request_id) {
+          if (hc->client_id() == -1) {
+            g_core->logging->Log(
+                LogName::kBaNetworking, LogLevel::kDebug, [&data, request_id] {
+                  return "ConnectionToHostUDP: accepted as client id="
+                         + std::to_string(data[1]) + " (request_id "
+                         + std::to_string(request_id) + ").";
+                });
+          }
           hc->set_client_id(data[1]);
         }
       }
@@ -555,6 +580,8 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
           std::vector<uint8_t> data2(data_size - 2);
           memcpy(data2.data(), data + 2, data_size - 2);
           hc->HandleGamePacketCompressed(data2);
+        } else if (hc && hc->addr() == addr) {
+          hc->NoteMismatchedRequestIdPacket(request_id);
         }
       }
       break;
@@ -585,8 +612,8 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
             if (!keep_trying) {
               if (!printed_host_disconnect_) {
                 g_base->ScreenMessage(
-                    g_base->assets->GetResourceString(
-                        "connectionFailedVersionMismatchText"),
+                    base::BuiltinStrings::Net::ConnectionFailedVersionMismatch()
+                        ->Evaluate(),
                     {1, 0, 0});
                 printed_host_disconnect_ = true;
               }
@@ -594,24 +621,25 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
           } else if (data[0] == BA_PACKET_CLIENT_DENY_PARTY_FULL) {
             if (!printed_host_disconnect_) {
               if (print_udp_connect_progress_) {
-                g_base->ScreenMessage(g_base->assets->GetResourceString(
-                                          "connectionFailedPartyFullText"),
-                                      {1, 0, 0});
+                g_base->ScreenMessage(
+                    base::BuiltinStrings::Net::ConnectionFailedPartyFull()
+                        ->Evaluate(),
+                    {1, 0, 0});
               }
               printed_host_disconnect_ = true;
             }
           } else if (data[0] == BA_PACKET_CLIENT_DENY_ALREADY_IN_PARTY) {
             if (!printed_host_disconnect_) {
               g_base->ScreenMessage(
-                  g_base->assets->GetResourceString(
-                      "connectionFailedHostAlreadyInPartyText"),
+                  base::BuiltinStrings::Net::ConnectionFailedHostInOtherParty()
+                      ->Evaluate(),
                   {1, 0, 0});
               printed_host_disconnect_ = true;
             }
           } else {
             if (!printed_host_disconnect_) {
               g_base->ScreenMessage(
-                  g_base->assets->GetResourceString("connectionRejectedText"),
+                  base::BuiltinStrings::Net::ConnectionRejected()->Evaluate(),
                   {1, 0, 0});
               printed_host_disconnect_ = true;
             }
@@ -639,10 +667,11 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
         client_instance_buffer[data_size - 4] = 0;  // terminate string
         std::string client_instance_uuid = &(client_instance_buffer[0]);
 
-        if (static_cast<int>(connections_to_clients_.size() + 1)
+        if (static_cast<int>(connections_to_clients_.size()
+                             + (appmode->PartyCountsHost() ? 1 : 0))
             >= appmode->public_party_max_size()) {
           // If we've reached our party size limit (including ourself in
-          // that count), reject.
+          // that count unless we're a dedicated server), reject.
 
           // Newer version have a specific party-full message; send that
           // first but also follow up with a generic deny message for older
@@ -657,19 +686,58 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
           // If we're connected to someone else, we can't have clients.
           g_base->network_writer->PushSendToCall(
               {BA_PACKET_CLIENT_DENY_ALREADY_IN_PARTY, request_id}, addr);
+        } else if (appmode->InReplay()) {
+          // We don't broadcast replay streams to clients (they never
+          // prepped the replay's package universe), so refuse joins
+          // while a replay is up. Reuses the already-in-party deny for
+          // now; a dedicated 'watching a replay' message is a
+          // follow-up.
+          g_core->logging->Log(
+              LogName::kBaNetworking, LogLevel::kDebug,
+              "Denying client-request; we're viewing a replay.");
+          g_base->network_writer->PushSendToCall(
+              {BA_PACKET_CLIENT_DENY_ALREADY_IN_PARTY, request_id}, addr);
         } else {
           // Otherwise go ahead and make them a new client connection.
           Object::Ref<ConnectionToClientUDP> connection_to_client;
 
           // Go through and see if we already have a client-connection for
-          // this request-id.
+          // this client.
+          std::optional<int> stale_connection_id;
           for (auto&& i : connections_to_clients_) {
             if (ConnectionToClientUDP* cc_udp = i.second->GetAsUDP()) {
               if (cc_udp->client_instance_uuid() == client_instance_uuid) {
-                connection_to_client = cc_udp;
+                // A repeat of the request we already accepted is
+                // normal (they resend until our accept arrives); keep
+                // that connection. A different request id means they
+                // gave up on that connection and started over (say we
+                // were backgrounded and they timed us out). That old
+                // connection tags its packets with the old id, which
+                // they now ignore, so it has to go.
+                if (cc_udp->request_id() == request_id) {
+                  connection_to_client = cc_udp;
+                } else {
+                  stale_connection_id = cc_udp->id();
+                  auto stale_msg = [cc_udp, request_id, &addr] {
+                    return "ConnectionSet: " + addr.AddressString() + ":"
+                           + std::to_string(addr.Port())
+                           + " sent a new join request (request_id "
+                           + std::to_string(request_id)
+                           + "); dropping its stale connection id="
+                           + std::to_string(cc_udp->id()) + " (request_id "
+                           + std::to_string(cc_udp->request_id())
+                           + ", connected="
+                           + std::to_string(cc_udp->can_communicate()) + ").";
+                  };
+                  g_core->logging->Log(LogName::kBaNetworking, LogLevel::kDebug,
+                                       stale_msg);
+                }
                 break;
               }
             }
+          }
+          if (stale_connection_id.has_value()) {
+            HandleClientDisconnected(*stale_connection_id);
           }
           if (!connection_to_client.exists()) {
             // Create them a client object.
@@ -700,7 +768,23 @@ void ConnectionSet::HandleIncomingUDPPacket(const std::vector<uint8_t>& data_in,
             connection_to_client = Object::New<ConnectionToClientUDP>(
                 addr, client_instance_uuid, request_id, client_id);
             connections_to_clients_[client_id] = connection_to_client;
+            g_core->logging->Log(
+                LogName::kBaNetworking, LogLevel::kDebug,
+                [client_id, request_id, &addr] {
+                  return "ConnectionSet: accepted join request from "
+                         + addr.AddressString() + ":"
+                         + std::to_string(addr.Port())
+                         + " as new connection id=" + std::to_string(client_id)
+                         + " (request_id " + std::to_string(request_id) + ").";
+                });
           }
+
+          // Stash the protocol version they claimed. We don't gate
+          // connects on it (negotiation happens in the handshake
+          // exchange), but it is the only clue we get about what is on
+          // the other end before then, so keep it for diagnostics.
+          connection_to_client->set_client_claimed_protocol_version(
+              protocol_id);
 
           // If we got to this point, regardless of whether we already had a
           // connection or not, tell them they're accepted.

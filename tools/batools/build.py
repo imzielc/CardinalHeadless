@@ -2,14 +2,12 @@
 #
 """General functionality related to running builds."""
 
-from __future__ import annotations
-
 import os
+import re
 import sys
 import socket
 import subprocess
 from enum import Enum
-from pathlib import Path
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never
 
@@ -124,17 +122,20 @@ class LazyBuildCategory(Enum):
 
     RESOURCES = 'resources_src'
     ASSETS = 'assets_src'
-    META = 'meta_src'
+    CODEGEN = 'codegen_src'
     CMAKE = 'cmake_src'
+    LINUX_PORTABLE_NATIVE = 'linux_portable_native_src'
     WIN = 'win_src'
     DUMMYMODULES = 'dummymodules_src'
+    VANILLA_COMPLETIONS = 'vanilla_completions_src'
+    CHECK_ENVIRONMENT = 'check_environment_src'
 
 
 def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
     """Run some lazybuild presets."""
 
-    # Meta builds.
-    if category is LazyBuildCategory.META:
+    # Codegen builds.
+    if category is LazyBuildCategory.CODEGEN:
         LazyBuildContext(
             target=target,
             command=command,
@@ -142,17 +143,25 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
             # away, its not safe to have multiple builds going with it
             # at once.
             buildlockname=category.value,
-            # Regular paths; changes to these will trigger meta build.
+            # Regular paths; changes to these will trigger codegen build.
             srcpaths=[
                 'Makefile',
-                'src/meta',
-                'src/ballistica/shared/ballistica.h',
+                'src/codegen',
+                # The shared tables engine C++ is generated from (see
+                # batools.character_ranges / batools.character_rig /
+                # batools.special_chars / batools.cpp_enums). Anything
+                # under tools/ that a codegen target reads must be
+                # listed here, or an edit to it won't trigger codegen.
+                'tools/bacommon/characterranges.py',
+                'tools/bacommon/characterrig.py',
+                'tools/bacommon/text.py',
+                'tools/bacommon/nativeenums.py',
                 '.efrocachemap',
             ],
-            # Our meta Makefile targets generally don't list tools
+            # Our codegen Makefile targets generally don't list tools
             # scripts that can affect their creation as sources, so
             # let's set up a catch-all here: when any of our tools stuff
-            # changes we'll blow away all existing meta builds.
+            # changes we'll blow away all existing codegen builds.
             #
             # Update: also including featureset-defs here; any time
             # we're mucking with those it's good to start things fresh
@@ -162,13 +171,13 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
                 'tools/efrotoolsinternal',
                 'tools/batools',
                 'tools/batoolsinternal',
-                'config/featuresets',
+                'pconfig/featuresets',
             ],
             # Maintain a hash of all srcpaths and do a full-clean
             # whenever that changes. Takes care of orphaned files if a
             # featureset is removed/etc.
             manifest_file=f'.cache/lazybuild/manifest_{category.value}',
-            command_fullclean='make meta-clean',
+            command_fullclean='make codegen-clean',
         ).run()
 
     # CMake builds.
@@ -189,7 +198,43 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
             ],
             dirfilter=(
                 lambda root, dirname: not (
-                    root == 'src' and dirname in {'meta', 'tools', 'external'}
+                    root == 'src'
+                    and dirname in {'codegen', 'tools', 'external'}
+                )
+            ),
+            command=command,
+        ).run()
+
+    # Remote linux-portable binary builds (the Steam Deck iteration
+    # loop). Only what goes into the binary -- notably NOT src/assets,
+    # so a .py-only edit skips the remote build round trip entirely.
+    # (Embedded python is covered: pyembed generates into src/ballistica.)
+    elif category is LazyBuildCategory.LINUX_PORTABLE_NATIVE:
+        native_externals = {
+            'cpp-httplib',
+            'linux-portable-deps',
+            'linux-portable-deps-debug',
+            'monocypher',
+            'open_dynamics_engine-ef',
+            'qr_code_generator',
+            'stb',
+            'utfcpp',
+            'yyjson',
+            'zstd',
+        }
+        LazyBuildContext(
+            target=target,
+            buildlockname=None,
+            srcpaths=[
+                'src/ballistica',
+                'src/external',
+                'ballisticakit-cmake/CMakeLists.txt',
+                'tools/batools/linuxportable.py',
+                'tools/batools/linuxportableengine.py',
+            ],
+            dirfilter=(
+                lambda root, dirname: not (
+                    root == 'src/external' and dirname not in native_externals
                 )
             ),
             command=command,
@@ -199,7 +244,7 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
     elif category is LazyBuildCategory.WIN:
 
         def _win_dirfilter(root: str, dirname: str) -> bool:
-            if root == 'src' and dirname in {'meta', 'tools'}:
+            if root == 'src' and dirname in {'codegen', 'tools'}:
                 return False
             if root == 'src/external' and dirname != 'windows':
                 return False
@@ -257,19 +302,38 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
                 'Makefile',
                 'tools',
                 'src/assets',
-                'src/external/python-apple',
                 '.efrocachemap',
-                # Needed to rebuild on asset-package changes.
-                'config/projectconfig.json',
+                # Needed to rebuild on asset-bundle apversion
+                # changes ("assets" field). projectconfig is the
+                # single source of truth post-migration; any
+                # change here flows through to bundle-manifest
+                # rules that depend on it directly.
+                'pconfig/projectconfig.json',
             ],
-            # This file won't exist if we are using a dev asset-package,
-            # in which case we want to always run so we can ask the
-            # server for package updates each time.
-            srcpaths_exist=[
-                '.cache/asset_package_resolved',
-            ],
+            # The asset bundle under .cache/asset_bundle is an OUTPUT of
+            # this build, and lazybuild otherwise keys only on input
+            # srcpaths (by mtime, which can't even see a deletion) -- so
+            # blowing it away (e.g. a manual `rm -rf .cache/asset_bundle`)
+            # wouldn't re-trigger the build: the inner Makefile bundle rule
+            # that regenerates the manifests never runs, and staging then
+            # dies on the missing manifest. srcpaths_exist rebuilds when a
+            # listed path is gone; point it at the dir itself rather than
+            # enumerating each profile's manifest, so it guards the `rm -rf`
+            # case without needing updates as new bundle profiles are added,
+            # and -- since the dir exists as long as ANY profile is built --
+            # it doesn't spuriously re-trigger a single-variant build whose
+            # sibling profile was never built.
+            srcpaths_exist=['.cache/asset_bundle'],
             command=command,
             filefilter=_filefilter,
+            # Force a rebuild when re-fetching bundled assets: a
+            # server-side recipe/pipeline-version bump changes the built
+            # output without touching any local input the source-hashing
+            # sees, so without this the whole assets sub-build is skipped
+            # before the Makefile bundle rule (and asset_bundle_build's own
+            # early-out, also keyed on this var) ever run. See the
+            # BA_ASSET_BUNDLE_FORCE_REFETCH note in the /baclient skill.
+            force=os.environ.get('BA_ASSET_BUNDLE_FORCE_REFETCH') == '1',
         )
 
         # TEMP HACK - rebuild with any src-master assets change on my
@@ -303,7 +367,7 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
             # definitely want to restrict to one at a time.
             buildlockname=category.value,
             srcpaths=[
-                'config/featuresets',
+                'pconfig/featuresets',
                 'tools/batools/dummymodule.py',
                 'src/ballistica',
                 '.efrocachemap',
@@ -315,6 +379,39 @@ def lazybuild(target: str, category: LazyBuildCategory, command: str) -> None:
             # featureset is removed/etc.
             manifest_file=f'.cache/lazybuild/manifest_{category.value}',
             command_fullclean='make dummymodules-clean',
+        ).run()
+
+    # Vanilla completions: introspect the runtime Python tree against
+    # the dummy modules and dump a JSON completion index. Inputs are
+    # the runtime Python sources plus the generator script; the
+    # dummymodules dep handled at Make level since DUMMYMODULES has
+    # its own srcpath set.
+    elif category is LazyBuildCategory.VANILLA_COMPLETIONS:
+        LazyBuildContext(
+            target=target,
+            buildlockname=category.value,
+            srcpaths=[
+                'src/assets/ba_data/python',
+                'tools/batools/vanillacompletions.py',
+            ],
+            command=command,
+        ).run()
+
+    elif category is LazyBuildCategory.CHECK_ENVIRONMENT:
+        LazyBuildContext(
+            target=target,
+            buildlockname=category.value,
+            srcpaths=[
+                'src/assets/ba_data/python',
+                'build/dummymodules',
+                'tools/efro',
+                'tools/efrotools',
+                'tools/bacommon',
+                'tools/batools/checkenvironment.py',
+                'pconfig/toolconfigsrc/mypy.ini',
+                'pconfig/toolconfigsrc/pylintrc',
+            ],
+            command=command,
         ).run()
 
     else:
@@ -351,8 +448,15 @@ def archive_old_builds(
     # this works.
     for fname in sorted(files_to_archive):
         print('Archiving ' + fname, file=sys.stderr)
+        # Concurrent publish jobs (push-all-servers /
+        # push-all-test-packages) can race to archive the same file
+        # between our ls above and this mv; a vanished source means
+        # the other job got it first, which is fine — only fail if
+        # the mv failed with the source still present.
+        src = builds_dir + '/' + fname
         ssh_run(
-            'mv "' + builds_dir + '/' + fname + '" "' + builds_dir + '/old/"'
+            'mv "' + src + '" "' + builds_dir + '/old/"'
+            ' || [ ! -e "' + src + '" ]'
         )
 
 
@@ -470,17 +574,21 @@ def checkenv() -> None:
             'clang-format is required; please install it via apt, brew, etc.'
         )
 
-    # Make sure they've got pip for that python version.
+    # Make sure they've got uv on PATH (we use it to manage venvs and
+    # install packages; ``make env`` will fail without it). Historically
+    # this checked for ``pip`` inside the venv, but since switching to
+    # uv-built venvs that no longer holds — uv doesn't seed pip into
+    # venvs by default and we drive installs via ``uv pip install``.
     if (
         subprocess.run(
-            [sys.executable, '-m', 'pip', '--version'],
-            check=False,
-            capture_output=True,
+            ['uv', '--version'], check=False, capture_output=True
         ).returncode
         != 0
     ):
         raise CleanError(
-            f'pip (for {sys.executable}) is required; please install it.'
+            'uv is required; please install it'
+            ' (https://docs.astral.sh/uv/, brew install uv, or'
+            ' curl -LsSf https://astral.sh/uv/install.sh | sh).'
         )
 
     print(f'{Clr.BLD}Environment ok.{Clr.RST}', flush=True)
@@ -514,6 +622,30 @@ def _get_server_config_raw_contents(projroot: str) -> str:
     return textwrap.dedent('\n'.join(lines[firstline : lastline + 1]))
 
 
+def get_scene_v1_protocol_version_max(projroot: str) -> int | None:
+    """Return kProtocolVersionMax as declared in scene_v1.h.
+
+    Tooling that runs without an engine (server-config template
+    generation, etc.) reads the newest protocol we support straight
+    from the header so it can never drift from the C++ side.
+
+    Returns None if the project has no scene_v1.h (spinoffs that
+    omit the scene_v1 feature-set).
+    """
+    path = os.path.join(projroot, 'src', 'ballistica', 'scene_v1', 'scene_v1.h')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8') as infile:
+        match = re.search(
+            r'^const int kProtocolVersionMax = (\d+);$',
+            infile.read(),
+            flags=re.MULTILINE,
+        )
+    if match is None:
+        raise CleanError(f'Could not find kProtocolVersionMax in {path}.')
+    return int(match.group(1))
+
+
 def _get_server_config_template_toml(projroot: str) -> str:
     from tomlkit import document, dumps
     from bacommon.servermanager import ServerConfig
@@ -528,13 +660,20 @@ def _get_server_config_template_toml(projroot: str) -> str:
     cfg.unclean_exit_minutes = 90
     cfg.idle_exit_minutes = 20
     cfg.admins = ['a-YOUR-ID-HERE', 'a-ANOTHER-ID-HERE']
-    cfg.protocol_version = 36
+    # In spinoffs without the scene_v1 feature-set there is no header
+    # to read; the template value is purely illustrative there, so use
+    # a stand-in.
+    protocol_version_max = get_scene_v1_protocol_version_max(projroot)
+    cfg.protocol_version = (
+        44 if protocol_version_max is None else protocol_version_max
+    )
     cfg.session_max_players_override = 8
     cfg.playlist_inline = []
     cfg.team_names = ('Red', 'Blue')
     cfg.team_colors = ((0.1, 0.25, 1.0), (1.0, 0.25, 0.2))
     cfg.public_ipv4_address = '123.123.123.123'
     cfg.public_ipv6_address = '123A::A123:23A1:A312:12A3:A213:2A13'
+    cfg.password = 'changeme'
     cfg.log_levels = {'ba.lifecycle': 'INFO', 'ba.assets': 'INFO'}
 
     lines_in = _get_server_config_raw_contents(projroot).splitlines()
@@ -602,17 +741,47 @@ def filter_server_config_toml(projroot: str, infilepath: str) -> str:
     )
 
 
-def _brew_h_resolved(header_path: str) -> str:
-    """Return resolved symlink path for a homebrew header, or '' if absent."""
-    p = Path(header_path)
-    return str(p.resolve()) if p.exists() else ''
+def _cmake_cache_has_missing_cellar_path(dirname: str) -> bool:
+    """Return whether any Homebrew Cellar paths in a cmake cache are gone.
+
+    CMake resolves pkg-config results to versioned Cellar paths at configure
+    time. When homebrew updates a package the old versioned path is removed,
+    causing linker errors on the next build. Scanning CMakeCache.txt for any
+    path matching ``*/Cellar/<pkg>/<ver>`` and checking whether it still
+    exists on disk catches all affected packages automatically without
+    needing to enumerate them individually. No-op on Linux, where packages
+    live at stable paths with no Cellar directories.
+    """
+    cmake_cache_path = os.path.join(dirname, 'CMakeCache.txt')
+    if not os.path.isfile(cmake_cache_path):
+        return False
+    with open(cmake_cache_path, encoding='utf-8') as cache_file:
+        cache_text = cache_file.read()
+    for cellar_path in sorted(
+        set(re.findall(r'/[^\s;]+/Cellar/[^/\s;]+/[^/\s;]+', cache_text))
+    ):
+        if not os.path.isdir(cellar_path):
+            print(
+                f'{Clr.BLU}Homebrew Cellar path no longer exists:'
+                f' {cellar_path}; package was likely updated.'
+                f' Clearing existing build at "{dirname}" to'
+                f' avoid stale cmake cache linker errors.{Clr.RST}'
+            )
+            return True
+    return False
 
 
-def cmake_prep_dir(dirname: str, verbose: bool = False) -> None:
+def cmake_prep_dir(
+    dirname: str,
+    verbose: bool = False,
+    extra_entries: dict[str, str] | None = None,
+) -> None:
     """Create a dir, recreating it when cmake/python/etc. versions change.
 
     Useful to prevent builds from breaking when cmake or other components
-    are updated.
+    are updated. ``extra_entries`` adds caller-specific values that should
+    also force a fresh dir when they change (a build container image, a
+    configure-time option set, etc.).
     """
     import json
 
@@ -629,7 +798,7 @@ def cmake_prep_dir(dirname: str, verbose: bool = False) -> None:
     # away all cmake builds everywhere (to keep things clean if we
     # rename or move something in the build dir or if we change
     # something cmake doesn't properly handle without a fresh start).
-    entries: list[Entry] = [Entry('explicit cmake rebuild', '4')]
+    entries: list[Entry] = [Entry('explicit cmake rebuild', '5')]
 
     # Start fresh if cmake version changes.
     cmake_ver_output = subprocess.run(
@@ -677,39 +846,8 @@ def cmake_prep_dir(dirname: str, verbose: bool = False) -> None:
     )
     entries.append(Entry('mac_xcode_sdks', mac_xcode_sdks))
 
-    # Resolve Homebrew prefix (ARM: /opt/homebrew, Intel: /usr/local).
-    # Homebrew include paths are symlinks into versioned Cellar directories,
-    # so when a package is updated the resolved path changes. CMake bakes
-    # the old versioned paths into its cache, causing linker errors against
-    # libraries that no longer exist. We detect this by resolving the symlink
-    # for a few key headers and wiping the build dir when any of them change.
-    brew_prefix = (
-        '/opt/homebrew' if os.path.isdir('/opt/homebrew') else '/usr/local'
-    )
-
-    # ...or if homebrew SDL.h resolved path changes (happens for updates)
-    entries.append(
-        Entry(
-            'homebrew_sdl_h_resolved',
-            _brew_h_resolved(f'{brew_prefix}/include/SDL2/SDL.h'),
-        )
-    )
-
-    # ...or if homebrew pango resolved path changes (happens for updates)
-    entries.append(
-        Entry(
-            'homebrew_pango_h_resolved',
-            _brew_h_resolved(f'{brew_prefix}/include/pango-1.0/pango/pango.h'),
-        )
-    )
-
-    # ...or if homebrew harfbuzz resolved path changes (happens for updates)
-    entries.append(
-        Entry(
-            'homebrew_hb_h_resolved',
-            _brew_h_resolved(f'{brew_prefix}/include/harfbuzz/hb.h'),
-        )
-    )
+    for name, value in (extra_entries or {}).items():
+        entries.append(Entry(name, value))
 
     # Ok; do the thing.
     verfilename = os.path.join(dirname, '.ba_cmake_env')
@@ -736,6 +874,9 @@ def cmake_prep_dir(dirname: str, verbose: bool = False) -> None:
             changed = True
             break
 
+    if not changed:
+        changed = _cmake_cache_has_missing_cellar_path(dirname)
+
     if changed:
         if verbose:
             print(
@@ -752,3 +893,14 @@ def cmake_prep_dir(dirname: str, verbose: bool = False) -> None:
     else:
         if verbose:
             print(f'{Clr.BLD}{title}:{Clr.RST} Keeping existing build dir.')
+
+
+def in_claude_sandbox() -> bool:
+    """Are we running inside Claude Code's command sandbox?
+
+    There, all network egress is forced through an authenticating proxy
+    that the JVM/Gradle won't use, so Gradle can only work offline.
+    """
+    return bool(os.environ.get('SANDBOX_RUNTIME')) or os.environ.get(
+        'ALL_PROXY', ''
+    ).startswith(('socks5://', 'socks5h://'))

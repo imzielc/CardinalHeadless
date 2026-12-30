@@ -5,10 +5,15 @@
 
 #include <list>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "ballistica/ui_v1/widget/container_widget.h"
+
+namespace ballistica::base {
+class LangStr;
+}
 
 namespace ballistica::ui_v1 {
 
@@ -31,7 +36,19 @@ class RootWidget : public ContainerWidget {
   auto overlay_window_stack() const -> StackWidget* {
     return overlay_stack_widget_;
   }
+
+  /// Called when the overlay stack's last child goes away; hands
+  /// selection back to what had it before the overlay ui appeared.
+  void OnOverlayStackEmptied();
+
   void SquadPress();
+
+  /// Whether a back/menu press would navigate somewhere rather than
+  /// land at the top level with nothing to do. Mirrors how our kCancel
+  /// handling routes: a popup on the overlay stack or an enabled global
+  /// back button means there is somewhere to go, and outside the main
+  /// menu a press brings up the in-game menu.
+  auto BackPressWouldNavigate() const -> bool;
 
   /// Called when UIScale or screen dimensions change.
   void OnUIScaleChange();
@@ -40,7 +57,20 @@ class RootWidget : public ContainerWidget {
   void OnLanguageChange() override;
   void UpdateLayout() override;
   void SetSquadSizeLabel(int val);
+
+  /// Text shown below the squad (party) button; nullptr for none.
+  void SetPartyNotice(std::shared_ptr<const base::LangStr> text);
+
+  /// Flash the squad (party) button for a while (0 to stop). Quick at
+  /// first, then a slower pulse.
+  void FlashPartyIcon(seconds_t duration);
+
   void SetAccountSignInState(bool signed_in, const std::string& name);
+
+  /// Draw the account button as this depiction json (the account's
+  /// name, server-composed) in place of its usual art and label; empty
+  /// for the usual button.
+  void SetAccountDepiction(const std::string& json);
 
   void SetTicketsMeterValue(int val);
   void SetTokensMeterValue(int val, bool gold_pass);
@@ -50,7 +80,12 @@ class RootWidget : public ContainerWidget {
   void SetLevelText(const std::string& val);
   void SetXPText(const std::string& val);
   void SetInboxState(int val, bool is_max, const std::string& announce_text);
-  void SetStoreStyle(const std::string& val);
+  /// Seasonal art for the store button: depiction json (empty for
+  /// none), drawn peeking over the top of the button.
+  void SetStoreDecoration(const std::string& depiction);
+  /// Each slot's depiction json (empty to draw by appearance), in slot
+  /// order.
+  void SetChestDepictions(const std::vector<std::string>& depictions);
   void SetChests(const std::string& chest_0_appearance,
                  const std::string& chest_1_appearance,
                  const std::string& chest_2_appearance,
@@ -123,12 +158,16 @@ class RootWidget : public ContainerWidget {
   void StepChests_(base::RenderPass* renderpass, seconds_t dt);
   void StepLeagueRank_(base::RenderPass* renderpass, seconds_t dt);
   void StepInbox_(base::RenderPass* renderpass, seconds_t dt);
+  void StepSquad_(base::RenderPass* renderpass, seconds_t dt);
+  void ApplySquadButtonColor_(float mult);
   void StepTicketsMeter_(base::RenderPass* renderpass, seconds_t dt);
   void StepTokensMeter_(base::RenderPass* renderpass, seconds_t dt);
   void AddMeter_(MeterType_ type, float h_align, float r, float g, float b,
                  bool plus, const std::string& s, const std::string& widget_id);
   void UpdateTokensMeterTextColor_();
   void UpdateAccountButtonColor_();
+  void UpdateAccountButtonLabel_();
+  void UpdateStoreDecorationTint_();
   void ShowTrophyMeterAnnotation_(const std::string& val,
                                   const Vector3f& color);
   void HideTrophyMeterAnnotation_();
@@ -150,7 +189,8 @@ class RootWidget : public ContainerWidget {
   std::string league_type_value_;
   std::string inbox_announce_text_str_;
   std::string open_me_text_;
-  std::string store_style_;
+  std::string store_decoration_json_;
+  bool store_ui_open_{};
   std::list<Button_> buttons_;
   std::list<Text_> texts_;
   std::list<Image_> images_;
@@ -192,6 +232,7 @@ class RootWidget : public ContainerWidget {
   Text_* xp_text_{};
   Text_* inbox_count_text_{};
   Text_* inbox_announce_text_{};
+  Text_* party_notice_text_{};
   Text_* trophy_meter_annotation_text_{};
   Text_* back_button_text_{};
   seconds_t update_pause_total_time_{};
@@ -199,6 +240,8 @@ class RootWidget : public ContainerWidget {
   seconds_t update_time_{};
   seconds_t league_rank_anim_start_time_{};
   seconds_t inbox_anim_flash_time_{};
+  seconds_t squad_flash_start_time_{};
+  seconds_t squad_flash_end_time_{};
   seconds_t tickets_anim_start_time_{};
   seconds_t tickets_anim_end_time_{};
   seconds_t tokens_anim_start_time_{};
@@ -238,6 +281,8 @@ class RootWidget : public ContainerWidget {
   bool translations_dirty_{true};
   bool league_rank_animating_{};
   bool inbox_animating_{};
+  bool squad_animating_{};
+  bool party_window_open_{};
   bool inbox_count_is_max_vis_value_{};
   bool inbox_count_is_max_value_{};
   bool tickets_meter_live_display_dirty_{};
@@ -247,9 +292,12 @@ class RootWidget : public ContainerWidget {
   bool highlight_potential_token_purchases_{};
   bool ui_open_states_dirty_{true};
   bool account_button_signed_in_{};
+  std::string account_name_;
+  std::string account_depiction_json_;
   bool trophy_meter_open_{};
 
   static int update_pause_count_;
+  static seconds_t update_pause_start_time_;
 };
 
 }  // namespace ballistica::ui_v1

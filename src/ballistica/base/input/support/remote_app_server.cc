@@ -3,9 +3,13 @@
 #include "ballistica/base/input/support/remote_app_server.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
 #include "ballistica/base/audio/audio.h"
 #include "ballistica/base/graphics/graphics.h"
 #include "ballistica/base/graphics/support/screen_messages.h"
@@ -16,6 +20,8 @@
 #include "ballistica/core/platform/platform.h"
 #include "ballistica/core/platform/support/min_sdl.h"
 #include "ballistica/shared/foundation/event_loop.h"
+#include "ballistica/shared/foundation/input_types.h"
+#include "ballistica/shared/generic/json_facade.h"
 #include "ballistica/shared/generic/utils.h"
 
 namespace ballistica::base {
@@ -70,6 +76,40 @@ void RemoteAppServer::HandleData(int socket, uint8_t* buffer, size_t amt,
       // here, but I don't know what we could do in response. Just gonna ignore
       // them.
       // }
+      break;
+    }
+    case BA_PACKET_REMOTE_GAME_QUERY_V2: {
+      // Type byte + 4 byte query-id + at minimum '{}'. Anyone can send
+      // these, so stay quiet about junk.
+      if (amt < 7 || amt > 512) {
+        break;
+      }
+      auto doc = JsonDoc::Parse(
+          std::string_view(reinterpret_cast<const char*>(buffer + 5), amt - 5),
+          {.max_bytes = 512});
+      if (!doc || !doc->root().is_object() || doc->root()["v"].int_or(0) < 1) {
+        break;
+      }
+      std::string response;
+      {
+        JsonBuilder builder;
+        JsonObjBuilder dict = builder.root_object();
+        dict.Add("v", 1);
+        dict.Add("i", g_base->LocalAppInstanceUUID());
+        dict.Add("n", g_core->platform->GetDeviceName());
+        dict.Add("b", kEngineBuildNumber);
+        response = builder.Write();
+      }
+      std::vector<uint8_t> msg(5 + response.size());
+      msg[0] = BA_PACKET_REMOTE_GAME_RESPONSE_V2;
+      memcpy(msg.data() + 1, buffer + 1, 4);
+      memcpy(msg.data() + 5, response.data(), response.size());
+
+      // This needs to be locked during any sd changes/writes.
+      std::scoped_lock lock(g_base->network_reader->sd_mutex());
+      sendto(socket, reinterpret_cast<socket_send_data_t*>(msg.data()),
+             static_cast_check_fit<socket_send_length_t>(msg.size()), 0, addr,
+             static_cast<socklen_t>(addr_len));
       break;
     }
     case BA_PACKET_REMOTE_ID_REQUEST: {
@@ -154,29 +194,7 @@ void RemoteAppServer::HandleData(int socket, uint8_t* buffer, size_t amt,
       // They told us they're leaving.. free up their slot.
       if (amt == 2 && buffer[1] < kMaxRemoteAppClients) {
         int joystickID = buffer[1];
-
-        // Tell our delegate to kill its local joystick.
-        RemoteAppClient* client = clients_ + joystickID;
-        if (clients_[joystickID].in_use) {
-          // Print 'Billy Bob's iPhone Disconnected'.
-          char m[256];
-          snprintf(m, sizeof(m), "%s", client->display_name);
-
-          // Replace ${CONTROLLER} with it in our message.
-          std::string s =
-              g_base->assets->GetResourceString("controllerDisconnectedText");
-          Utils::StringReplaceOne(&s, "${CONTROLLER}", m);
-          g_base->logic->event_loop()->PushCall([s] {
-            g_base->graphics->screenmessages->AddScreenMessage(
-                s, false, Vector3f(1, 1, 1));
-          });
-          g_base->logic->event_loop()->PushCall(
-              [] { g_base->audio->SafePlaySysSound(SysSoundID::kCorkPop); });
-          g_base->input->PushRemoveInputDeviceCall(client->joystick_, false);
-          client->joystick_ = nullptr;
-          client->in_use = false;
-          client->name[0] = 0;
-        }
+        RemoveClient_(joystickID);
 
         // Send an ack.
         uint8_t data[1] = {BA_PACKET_REMOTE_DISCONNECT_ACK};
@@ -346,6 +364,41 @@ void RemoteAppServer::HandleData(int socket, uint8_t* buffer, size_t amt,
   }
 }
 
+void RemoteAppServer::RemoveClient_(int index) {
+  if (index < 0 || index >= kMaxRemoteAppClients || !clients_[index].in_use) {
+    return;
+  }
+  RemoteAppClient* client = clients_ + index;
+
+  // Print 'Billy Bob's iPhone Disconnected'.
+  char m[256];
+  snprintf(m, sizeof(m), "%s", client->display_name);
+
+  std::string s = BuiltinStrings::Input::ControllerDisconnected(m)->Evaluate();
+  g_base->logic->event_loop()->PushCall([s] {
+    g_base->graphics->screenmessages->AddScreenMessage(s, false,
+                                                       Vector3f(1, 1, 1));
+  });
+  g_base->logic->event_loop()->PushCall([] {
+    // (Silent until an app-mode supplies the jingle.)
+    if (auto* sound = g_base->assets->base_assets().cork_pop_if_supplied()) {
+      g_base->audio->SafePlaySound(sound);
+    }
+  });
+
+  // Tell our delegate to kill its local joystick.
+  g_base->input->PushRemoveInputDeviceCall(client->joystick_, false);
+  client->joystick_ = nullptr;
+  client->in_use = false;
+  client->name[0] = 0;
+}
+
+void RemoteAppServer::DropAllClients() {
+  for (int i = 0; i < kMaxRemoteAppClients; ++i) {
+    RemoveClient_(i);
+  }
+}
+
 auto RemoteAppServer::GetClient(int request_id, struct sockaddr* addr,
                                 size_t addr_len, const char* name,
                                 bool using_v2) -> int {
@@ -370,17 +423,19 @@ auto RemoteAppServer::GetClient(int request_id, struct sockaddr* addr,
         char m[256];
         snprintf(m, sizeof(m), "%s", clients_[i].display_name);
 
-        // Replace ${CONTROLLER} with it in our message.
         std::string s =
-            g_base->assets->GetResourceString("controllerReconnectedText");
-        Utils::StringReplaceOne(&s, "${CONTROLLER}", m);
+            BuiltinStrings::Input::ControllerReconnected(m)->Evaluate();
         g_base->logic->event_loop()->PushCall([s] {
           g_base->graphics->screenmessages->AddScreenMessage(s, false,
                                                              Vector3f(1, 1, 1));
         });
         g_base->logic->event_loop()->PushCall([] {
+          // (Silent until an app-mode supplies the jingle.)
           if (g_base->assets->asset_loads_allowed()) {
-            g_base->audio->SafePlaySysSound(SysSoundID::kGunCock);
+            if (auto* sound =
+                    g_base->assets->base_assets().gun_cocking_if_supplied()) {
+              g_base->audio->SafePlaySound(sound);
+            }
           }
         });
       }
@@ -420,18 +475,19 @@ auto RemoteAppServer::GetClient(int request_id, struct sockaddr* addr,
       // Print 'Billy Bob's iPhone Connected'
       snprintf(m, sizeof(m), "%s", clients_[i].display_name);
 
-      // Replace ${CONTROLLER} with it in our message.
-      std::string s =
-          g_base->assets->GetResourceString("controllerConnectedText");
-      Utils::StringReplaceOne(&s, "${CONTROLLER}", m);
+      std::string s = BuiltinStrings::Input::ControllerConnected(m)->Evaluate();
       g_base->logic->event_loop()->PushCall([s] {
         g_base->graphics->screenmessages->AddScreenMessage(s, false,
                                                            Vector3f(1, 1, 1));
       });
 
       g_base->logic->event_loop()->PushCall([] {
+        // (Silent until an app-mode supplies the jingle.)
         if (g_base->assets->asset_loads_allowed()) {
-          g_base->audio->SafePlaySysSound(SysSoundID::kGunCock);
+          if (auto* sound =
+                  g_base->assets->base_assets().gun_cocking_if_supplied()) {
+            g_base->audio->SafePlaySound(sound);
+          }
         }
       });
 
@@ -465,14 +521,14 @@ void RemoteAppServer::HandleRemoteEvent(RemoteAppClient* client,
   // Ok we got some data from the remote.
   // All we have to do is translate it into an SDL event and feed it to our
   // manual joystick we made.
-  SDL_Event e{};
+  BAEvent e{};
   switch (b) {
     case RemoteEventType::kBombPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 2;
       break;
     case RemoteEventType::kBombRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 2;
       break;
 
@@ -480,51 +536,51 @@ void RemoteAppServer::HandleRemoteEvent(RemoteAppClient* client,
       // but it should be fine to just emulate it via the button-press.
     case RemoteEventType::kMenu:
     case RemoteEventType::kMenuPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 5;
       break;
     case RemoteEventType::kMenuRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 5;
       break;
     case RemoteEventType::kJumpPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 0;
       break;
     case RemoteEventType::kJumpRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 0;
       break;
     case RemoteEventType::kThrowPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 3;
       break;
     case RemoteEventType::kThrowRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 3;
       break;
     case RemoteEventType::kPunchPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 1;
       break;
     case RemoteEventType::kPunchRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 1;
       break;
     case RemoteEventType::kHoldPositionPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 25;
       break;
     case RemoteEventType::kHoldPositionRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 25;
       break;
     case RemoteEventType::kRunPress:
-      e.type = SDL_JOYBUTTONDOWN;
+      e.type = BA_JOYBUTTONDOWN;
       e.jbutton.button = 64;
       break;
     case RemoteEventType::kRunRelease:
-      e.type = SDL_JOYBUTTONUP;
+      e.type = BA_JOYBUTTONUP;
       e.jbutton.button = 64;
       break;
 
@@ -544,16 +600,16 @@ void RemoteAppServer::HandleRemoteEvent(RemoteAppClient* client,
 
 void RemoteAppServer::HandleRemoteFloatEvent(RemoteAppClient* client,
                                              RemoteEventType b, float val) {
-  SDL_Event e{};
+  BAEvent e{};
   bool send = true;
   switch (b) {
     case RemoteEventType::kDPadH:
-      e.type = SDL_JOYAXISMOTION;
+      e.type = BA_JOYAXISMOTION;
       e.jaxis.axis = 0;
       e.jaxis.value = static_cast<int16_t>(32767 * val);
       break;
     case RemoteEventType::kDPadV:
-      e.type = SDL_JOYAXISMOTION;
+      e.type = BA_JOYAXISMOTION;
       e.jaxis.axis = 1;
       e.jaxis.value = static_cast<int16_t>(32767 * val);
       break;

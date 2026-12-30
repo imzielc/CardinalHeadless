@@ -6,16 +6,21 @@
 #include <string>
 #include <vector>
 
-#include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
 #include "ballistica/base/networking/network_reader.h"
+#include "ballistica/base/networking/networking.h"
 #include "ballistica/base/python/base_python.h"
 #include "ballistica/classic/support/classic_app_mode.h"
+#include "ballistica/core/logging/logging.h"
 #include "ballistica/core/logging/logging_macros.h"
 #include "ballistica/core/python/core_python.h"
 #include "ballistica/scene_v1/connection/connection_set.h"
 #include "ballistica/scene_v1/connection/connection_to_client.h"
 #include "ballistica/scene_v1/connection/connection_to_host_udp.h"
 #include "ballistica/scene_v1/python/scene_v1_python.h"
+#include "ballistica/scene_v1/support/huffman.h"
+#include "ballistica/scene_v1/support/player_spec.h"
+#include "ballistica/scene_v1/support/zstd_packet_codec.h"
 #include "ballistica/shared/foundation/macros.h"
 #include "ballistica/shared/math/vector3f.h"
 #include "ballistica/shared/networking/sockaddr.h"
@@ -110,6 +115,37 @@ static PyMethodDef PySetPublicPartyNameDef = {
     "set_public_party_name(name: str) -> None\n"
     "\n"
     "(internal)",
+};
+
+// ------------------------ set_host_allow_favorites ---------------------------
+
+static auto PySetHostAllowFavorites(PyObject* self, PyObject* args,
+                                    PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int allow;
+  static const char* kwlist[] = {"allow", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
+                                   const_cast<char**>(kwlist), &allow)) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  appmode->set_host_allow_favorites(allow);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetHostAllowFavoritesDef = {
+    "set_host_allow_favorites",            // name
+    (PyCFunction)PySetHostAllowFavorites,  // method
+    METH_VARARGS | METH_KEYWORDS,          // flags
+
+    "set_host_allow_favorites(allow: bool) -> None\n"
+    "\n"
+    "Set whether clients joining us may save us to their favorites.\n"
+    "\n"
+    "Turn this off when our address or port won't stay the same, since\n"
+    "a saved entry would stop working. Clients learn it as they\n"
+    "connect, so set it before anyone joins.",
 };
 
 // ----------------------- set_public_party_stats_url --------------------------
@@ -296,14 +332,18 @@ static auto PySetAuthenticateClients(PyObject* self, PyObject* args,
                                      PyObject* keywds) -> PyObject* {
   BA_PYTHON_TRY;
   int enable;
-  int version;
-  static const char* kwlist[] = {"enable", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(
-          args, keywds, "p", const_cast<char**>(kwlist), &enable, &version)) {
+  int optional{};
+  static const char* kwlist[] = {"enable", "optional", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p|$p",
+                                   const_cast<char**>(kwlist), &enable,
+                                   &optional)) {
     return nullptr;
   }
   auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-  appmode->set_require_client_authentication(static_cast<bool>(enable));
+  appmode->set_client_auth_mode(!enable ? classic::ClientAuthMode::kOff
+                                : optional
+                                    ? classic::ClientAuthMode::kOptional
+                                    : classic::ClientAuthMode::kRequired);
   Py_RETURN_NONE;
   BA_PYTHON_CATCH;
 }
@@ -313,74 +353,92 @@ static PyMethodDef PySetAuthenticateClientsDef = {
     (PyCFunction)PySetAuthenticateClients,  // method
     METH_VARARGS | METH_KEYWORDS,           // flags
 
-    "set_authenticate_clients(enable: bool) -> None\n"
+    "set_authenticate_clients(enable: bool, *, optional: bool = False)"
+    " -> None\n"
     "\n"
-    "(internal)",
+    "(internal)\n"
+    "\n"
+    "With optional, auth is offered (while we're online) but not\n"
+    "required: joiners that can authenticate do, anyone else joins\n"
+    "unauthenticated. Affects connections made from then on.",
 };
 
-// ------------------------------- set_admins ----------------------------------
+// ----------------------- set_hosting_asset_packages --------------------------
 
-static auto PySetAdmins(PyObject* self, PyObject* args, PyObject* keywds)
+static auto PySetHostingAssetPackages(PyObject* self, PyObject* args,
+                                      PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  PyObject* packages_obj;
+  static const char* kwlist[] = {"packages", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "O",
+                                   const_cast<char**>(kwlist), &packages_obj)) {
+    return nullptr;
+  }
+  // Numeric ids; the engine keys packages by them as text.
+  std::vector<std::string> packages;
+  for (int64_t apvernum : Python::GetInts64(packages_obj)) {
+    packages.push_back(std::to_string(apvernum));
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  appmode->SetHostingAssetPackages(packages);
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetHostingAssetPackagesDef = {
+    "set_hosting_asset_packages",            // name
+    (PyCFunction)PySetHostingAssetPackages,  // method
+    METH_VARARGS | METH_KEYWORDS,            // flags
+
+    "set_hosting_asset_packages(packages: Sequence[int]) -> None\n"
+    "\n"
+    "Set the asset-package-versions this app run hosts with.\n"
+    "\n"
+    "This should be the launch metascan snapshot (the app's hosting\n"
+    "package universe; see asset-packages.md decision #36). Advertised\n"
+    "to LAN scanners in v2 host-query responses.\n"
+    "\n"
+    "(internal)\n"
+    "\n"
+    ":meta private:",
+};
+
+// --------------------------- set_host_password -------------------------------
+
+static auto PySetHostPassword(PyObject* self, PyObject* args, PyObject* keywds)
     -> PyObject* {
   BA_PYTHON_TRY;
-  PyObject* admins_obj;
-  static const char* kwlist[] = {"admins", nullptr};
+  PyObject* password_obj;
+  static const char* kwlist[] = {"password", nullptr};
   if (!PyArg_ParseTupleAndKeywords(args, keywds, "O",
-                                   const_cast<char**>(kwlist), &admins_obj)) {
+                                   const_cast<char**>(kwlist), &password_obj)) {
     return nullptr;
   }
   auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-
-  auto admins = Python::GetStrings(admins_obj);
-  std::set<std::string> adminset;
-  for (auto&& admin : admins) {
-    adminset.insert(admin);
+  std::string password;
+  if (password_obj != Py_None) {
+    password = Python::GetString(password_obj);
   }
-  appmode->set_admin_public_ids(adminset);
-
+  appmode->SetHostPassword(password);
   Py_RETURN_NONE;
   BA_PYTHON_CATCH;
 }
 
-static PyMethodDef PySetAdminsDef = {
-    "set_admins",                  // name
-    (PyCFunction)PySetAdmins,      // method
-    METH_VARARGS | METH_KEYWORDS,  // flags
+static PyMethodDef PySetHostPasswordDef = {
+    "set_host_password",             // name
+    (PyCFunction)PySetHostPassword,  // method
+    METH_VARARGS | METH_KEYWORDS,    // flags
 
-    "set_admins(admins: list[str]) -> None\n"
+    "set_host_password(password: str | None) -> None\n"
     "\n"
-    "(internal)",
-};
-
-// --------------------- set_enable_default_kick_voting ------------------------
-
-static auto PySetEnableDefaultKickVoting(PyObject* self, PyObject* args,
-                                         PyObject* keywds) -> PyObject* {
-  BA_PYTHON_TRY;
-  int enable;
-  static const char* kwlist[] = {"enable", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "p",
-                                   const_cast<char**>(kwlist), &enable)) {
-    return nullptr;
-  }
-  assert(g_base->logic);
-
-  if (auto* appmode{classic::ClassicAppMode::GetActiveOrWarn()}) {
-    appmode->set_kick_voting_enabled(static_cast<bool>(enable));
-  }
-
-  Py_RETURN_NONE;
-  BA_PYTHON_CATCH;
-}
-
-static PyMethodDef PySetEnableDefaultKickVotingDef = {
-    "set_enable_default_kick_voting",           // name
-    (PyCFunction)PySetEnableDefaultKickVoting,  // method
-    METH_VARARGS | METH_KEYWORDS,               // flags
-
-    "set_enable_default_kick_voting(enable: bool) -> None\n"
+    "Set the password clients must provide to join us.\n"
     "\n"
-    "(internal)",
+    "Pass None or an empty string for no password. Advertised (as a\n"
+    "required-flag only) in pre-join requirements-query responses.\n"
+    "\n"
+    "(internal)\n"
+    "\n"
+    ":meta private:",
 };
 
 // --------------------------- connect_to_party --------------------------------
@@ -397,11 +455,18 @@ static auto PyConnectToParty(PyObject* self, PyObject* args, PyObject* keywds)
   // be printed and most connection attempts will be silent todo: could
   // generalize this to pass all results to a callback instead
   int print_progress = 1;
-  static const char* kwlist[] = {"address", "port", "print_progress", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "O|ip",
-                                   const_cast<char**>(kwlist), &address_obj,
-                                   &port, &print_progress)) {
+  PyObject* password_obj{Py_None};
+  int prepped = 0;
+  static const char* kwlist[] = {"address",  "port",    "print_progress",
+                                 "password", "prepped", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
+          args, keywds, "O|ipOp", const_cast<char**>(kwlist), &address_obj,
+          &port, &print_progress, &password_obj, &prepped)) {
     return nullptr;
+  }
+  std::string password;
+  if (password_obj != Py_None) {
+    password = Python::GetString(password_obj);
   }
 
   // Error if we're not in our app-mode.
@@ -409,8 +474,8 @@ static auto PyConnectToParty(PyObject* self, PyObject* args, PyObject* keywds)
 
   address = Python::GetString(address_obj);
 
-  // Disallow in headless build (people were using this for spam-bots).
-
+  // Block outbound connects from headless binaries — prevents
+  // shipped server binaries being repurposed as spam bots.
   if (g_core->HeadlessMode()) {
     throw Exception("Not available in headless mode.");
   }
@@ -426,12 +491,16 @@ static auto PyConnectToParty(PyObject* self, PyObject* args, PyObject* keywds)
     }
   } catch (const std::exception&) {
     g_base->ScreenMessage(
-        g_base->assets->GetResourceString("invalidAddressErrorText"),
-        {1, 0, 0});
+        base::BuiltinStrings::Net::InvalidAddress()->Evaluate(), {1, 0, 0});
     Py_RETURN_NONE;
   }
+  g_core->logging->Log(LogName::kBaNetworking, LogLevel::kDebug, [&s] {
+    return "connect_to_party: enqueuing UDP connect to " + s.AddressString()
+           + ":" + std::to_string(s.Port()) + ".";
+  });
   appmode->connections()->PushHostConnectedUDPCall(
-      s, static_cast<bool>(print_progress));
+      s, static_cast<bool>(print_progress), password,
+      static_cast<bool>(prepped));
   Py_RETURN_NONE;
   BA_PYTHON_CATCH;
 }
@@ -442,7 +511,8 @@ static PyMethodDef PyConnectToPartyDef = {
     METH_VARARGS | METH_KEYWORDS,   // flags
 
     "connect_to_party(address: str, port: int | None = None,\n"
-    "  print_progress: bool = True) -> None\n"
+    "  print_progress: bool = True, password: str | None = None,\n"
+    "  prepped: bool = False) -> None\n"
     "\n"
     "(internal)",
 };
@@ -542,8 +612,9 @@ static auto PyGetConnectionToHostInfo2(PyObject* self, PyObject* args,
     auto args =
         g_core->python->objs().Get(core::CorePython::ObjID::kEmptyTuple);
     auto keywds = PythonRef::Stolen(Py_BuildValue(
-        "{sssisOsO}", "name", hc->party_name().c_str(), "build_number",
-        hc->build_number(), "address", addr_obj.get(), "port", port_obj.get()));
+        "{sssisOsOsO}", "name", hc->party_name().c_str(), "build_number",
+        hc->build_number(), "address", addr_obj.get(), "port", port_obj.get(),
+        "allow_favorites", hc->allow_favorites() ? Py_True : Py_False));
     auto result = g_scene_v1->python->objs()
                       .Get(SceneV1Python::ObjID::kHostInfoClass)
                       .Call(args, keywds);
@@ -628,32 +699,6 @@ static PyMethodDef PyDisconnectClientDef = {
     "\n"
     "(internal)",
 };
-
-// --------------------- get_client_ip -------------------------
-
-static auto PyGetClientIP(PyObject* self, PyObject* args, PyObject* keywds) -> PyObject* {
-  BA_PYTHON_TRY;
-  int client_id;
-  static const char* kwlist[] = {"client_id", nullptr};
-  if (!PyArg_ParseTupleAndKeywords(args, keywds, "i",
-                                   const_cast<char**>(kwlist), &client_id)) {
-    return nullptr;
-  }
-  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-  std::string ip = appmode->connections()->GetClientIP(client_id);
-  return PyUnicode_FromString(ip.c_str());
-  BA_PYTHON_CATCH;
-}
-
-static PyMethodDef PyGetClientIPDef = {
-    "get_client_ip",              // name
-    (PyCFunction)PyGetClientIP,   // method
-    METH_VARARGS | METH_KEYWORDS, // flags
-
-    "get_client_ip(client_id: int) -> str\n"
-    "\n"
-    "Return the IPv4 or IPv6 address for a connected client.\n"
-    "Returns an empty string if client_id is invalid.\n"};
 
 // --------------------- get_client_public_device_uuid -------------------------
 
@@ -749,6 +794,95 @@ static PyMethodDef PyGetClientPingDef = {
     "Return the current ping (RTT in ms) for a connected client.\n"
     "Returns -1.0 if client_id is invalid.\n"};
 
+// Wrap a serialized bacommon.hostui.Message as a host-ui jmessage.
+static auto HostUIJMessage_(const std::string& message) -> std::string {
+  return "{\"t\":" + std::to_string(BA_JMESSAGE_HOST_UI) + ",\"d\":" + message
+         + "}";
+}
+
+// ------------------------- host_ui_send_to_client ----------------------------
+
+static auto PyHostUISendToClient(PyObject* self, PyObject* args,
+                                 PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+  int client_id;
+  const char* message;
+  static const char* kwlist[] = {"client_id", "message", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "is",
+                                   const_cast<char**>(kwlist), &client_id,
+                                   &message)) {
+    return nullptr;
+  }
+  BA_PRECONDITION(g_base->InLogicThread());
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  auto&& clients{appmode->connections()->connections_to_clients()};
+  auto iter{clients.find(client_id)};
+  if (iter == clients.end()) {
+    Py_RETURN_FALSE;
+  }
+  ConnectionToClient* connection = iter->second.get();
+  if (!connection->can_communicate()
+      || connection->build_number() < BA_HOST_UI_MIN_BUILD) {
+    Py_RETURN_FALSE;
+  }
+  connection->SendJMessage(HostUIJMessage_(message));
+  Py_RETURN_TRUE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyHostUISendToClientDef = {
+    "host_ui_send_to_client",           // name
+    (PyCFunction)PyHostUISendToClient,  // method
+    METH_VARARGS | METH_KEYWORDS,       // flags
+
+    "host_ui_send_to_client(client_id: int, message: str) -> bool\n"
+    "\n"
+    "Send a serialized host-ui message to a connected client.\n"
+    "\n"
+    "Returns False (and sends nothing) if there is no such client or\n"
+    "it is too old to understand host-ui messages.\n"
+    "\n"
+    ":meta private:",
+};
+
+// -------------------------- host_ui_send_to_host -----------------------------
+
+static auto PyHostUISendToHost(PyObject* self, PyObject* args, PyObject* keywds)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  const char* message;
+  static const char* kwlist[] = {"message", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "s",
+                                   const_cast<char**>(kwlist), &message)) {
+    return nullptr;
+  }
+  BA_PRECONDITION(g_base->InLogicThread());
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  ConnectionToHost* host = appmode->connections()->connection_to_host();
+  if (host == nullptr || !host->can_communicate()
+      || host->build_number() < BA_HOST_UI_MIN_BUILD) {
+    Py_RETURN_FALSE;
+  }
+  host->SendJMessage(HostUIJMessage_(message));
+  Py_RETURN_TRUE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyHostUISendToHostDef = {
+    "host_ui_send_to_host",           // name
+    (PyCFunction)PyHostUISendToHost,  // method
+    METH_VARARGS | METH_KEYWORDS,     // flags
+
+    "host_ui_send_to_host(message: str) -> bool\n"
+    "\n"
+    "Send a serialized host-ui message to the host we are connected to.\n"
+    "\n"
+    "Returns False (and sends nothing) if we're not connected or the\n"
+    "host is too old to understand host-ui messages.\n"
+    "\n"
+    ":meta private:",
+};
+
 // ----------------------------- get_game_port ---------------------------------
 
 static auto PyGetGamePort(PyObject* self, PyObject* args) -> PyObject* {
@@ -801,56 +935,31 @@ static PyMethodDef PySetMasterServerSourceDef = {
     "(internal)",
 };
 
-// ----------------------------- host_scan_cycle -------------------------------
+// ------------------------ player_spec_display_string -------------------------
 
-static auto PyHostScanCycle(PyObject* self, PyObject* args, PyObject* keywds)
-    -> PyObject* {
+static auto PyPlayerSpecDisplayString(PyObject* self, PyObject* args,
+                                      PyObject* keywds) -> PyObject* {
   BA_PYTHON_TRY;
-  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-  appmode->HostScanCycle();
-  std::vector<classic::ClassicAppMode::ScanResultsEntry> results =
-      appmode->GetScanResults();
-  PyObject* py_list = PyList_New(0);
-  for (auto&& i : results) {
-    PyList_Append(py_list, Py_BuildValue("{ssss}", "display_string",
-                                         i.display_string.c_str(), "address",
-                                         i.address.c_str()));
+  const char* spec{};
+  static const char* kwlist[] = {"spec", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "s",
+                                   const_cast<char**>(kwlist), &spec)) {
+    return nullptr;
   }
-  return py_list;
+  return PyUnicode_FromString(PlayerSpec(spec).GetDisplayString().c_str());
   BA_PYTHON_CATCH;
 }
 
-static PyMethodDef PyHostScanCycleDef = {
-    "host_scan_cycle",             // name
-    (PyCFunction)PyHostScanCycle,  // method
-    METH_VARARGS | METH_KEYWORDS,  // flags
+static PyMethodDef PyPlayerSpecDisplayStringDef = {
+    "player_spec_display_string",            // name
+    (PyCFunction)PyPlayerSpecDisplayString,  // method
+    METH_VARARGS | METH_KEYWORDS,            // flags
 
-    "host_scan_cycle() -> list[dict[str, str]]\n"
+    "player_spec_display_string(spec: str) -> str\n"
     "\n"
-    "(internal)\n"
+    "Return how a player-spec string displays (account icon + name).\n"
     "\n"
     ":meta private:",
-};
-
-// ---------------------------- end_host_scanning ------------------------------
-
-static auto PyEndHostScanning(PyObject* self, PyObject* args, PyObject* keywds)
-    -> PyObject* {
-  BA_PYTHON_TRY;
-  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
-  appmode->EndHostScanning();
-  Py_RETURN_NONE;
-  BA_PYTHON_CATCH;
-}
-
-static PyMethodDef PyEndHostScanningDef = {
-    "end_host_scanning",             // name
-    (PyCFunction)PyEndHostScanning,  // method
-    METH_VARARGS | METH_KEYWORDS,    // flags
-
-    "end_host_scanning() -> None\n"
-    "\n"
-    "(internal)",
 };
 
 // ------------------------- have_connected_clients ----------------------------
@@ -923,7 +1032,7 @@ static PyMethodDef PyChatMessageDef = {
     (PyCFunction)PyChatMessage,    // method
     METH_VARARGS | METH_KEYWORDS,  // flags
 
-    "chatmessage(message: str | babase.Lstr,\n"
+    "chatmessage(message: str | babase.Lstr | babase.LangStr,\n"
     "  clients: Sequence[int] | None = None,\n"
     "  sender_override: str | None = None) -> None\n"
     "\n"
@@ -945,7 +1054,9 @@ static auto PyGetChatMessages(PyObject* self, PyObject* args, PyObject* keywds)
   auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
   PyObject* py_list = PyList_New(0);
   for (auto&& i : appmode->chat_messages()) {
-    PyList_Append(py_list, PyUnicode_FromString(i.c_str()));
+    // (PyList_Append doesn't steal the reference.)
+    PythonRef item(PyUnicode_FromString(i.c_str()), PythonRef::kSteal);
+    PyList_Append(py_list, item.get());
   }
   return py_list;
   BA_PYTHON_CATCH;
@@ -961,20 +1072,146 @@ static PyMethodDef PyGetChatMessagesDef = {
     "(internal)",
 };
 
+// ----------------------- get_chat_message_senders ----------------------------
+
+static auto PyGetChatMessageSenders(PyObject* self, PyObject* args,
+                                    PyObject* keywds) -> PyObject* {
+  BA_PYTHON_TRY;
+
+  BA_PRECONDITION(g_base->InLogicThread());
+  static const char* kwlist[] = {nullptr};
+  if (!PyArg_ParseTupleAndKeywords(args, keywds, "",
+                                   const_cast<char**>(kwlist))) {
+    return nullptr;
+  }
+  auto* appmode = classic::ClassicAppMode::GetActiveOrThrow();
+  PyObject* py_list = PyList_New(0);
+  for (auto&& i : appmode->chat_message_senders()) {
+    PythonRef item(PyUnicode_FromString(i.c_str()), PythonRef::kSteal);
+    PyList_Append(py_list, item.get());
+  }
+  return py_list;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyGetChatMessageSendersDef = {
+    "get_chat_message_senders",            // name
+    (PyCFunction)PyGetChatMessageSenders,  // method
+    METH_VARARGS | METH_KEYWORDS,          // flags
+
+    "get_chat_message_senders() -> list[str]\n"
+    "\n"
+    "Who sent each message :func:`get_chat_messages` returns.\n"
+    "\n"
+    "The names they show with, as the host attributed them; the list\n"
+    "lines up with that one.\n"
+    "\n"
+    ":meta private:",
+};
+
 // -----------------------------------------------------------------------------
+
+// ---------------------- set_packet_compression_dict --------------------------
+
+static auto PySetPacketCompressionDict(PyObject* self, PyObject* args)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  PyObject* bytes_obj;
+  if (!PyArg_ParseTuple(args, "O", &bytes_obj)) {
+    return nullptr;
+  }
+  if (!PyBytes_Check(bytes_obj)) {
+    throw Exception("expected bytes", PyExcType::kType);
+  }
+  auto* data = reinterpret_cast<const uint8_t*>(PyBytes_AS_STRING(bytes_obj));
+  auto size = static_cast<size_t>(PyBytes_GET_SIZE(bytes_obj));
+  std::vector<uint8_t> dict(data, data + size);
+  // Install (once per app run; replacing would break live connections).
+  if (g_scene_v1->zstd_packets == nullptr) {
+    g_scene_v1->zstd_packets = new ZstdPacketCodec(dict);
+  }
+  Py_RETURN_NONE;
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PySetPacketCompressionDictDef = {
+    "set_packet_compression_dict",  // name
+    PySetPacketCompressionDict,     // method
+    METH_VARARGS,                   // flags
+
+    "set_packet_compression_dict(data: bytes) -> None\n"
+    "\n"
+    "(internal)\n"
+    "\n"
+    "Install the zstd dictionary used to compress scene game packets\n"
+    "(bacommon.packetzstddict). Called once at app start; connections\n"
+    "made before it stay on the legacy huffman.",
+};
+
+// --------------------- packet_compression_selftest ---------------------------
+
+static auto PyPacketCompressionSelftest(PyObject* self, PyObject* args)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  // Round-trip a representative packet through the installed codec and
+  // report sizes: {'codec': 'zstd'|'huffman', 'raw': n, 'compressed': n}.
+  // A dev aid for checking a platform's zstd link at runtime.
+  std::vector<uint8_t> sample;
+  sample.push_back(17);  // BA_SCENEPACKET_MESSAGE-ish type byte.
+  for (int i = 0; i < 40; ++i) {
+    // Something like a run of compact set-attr-float commands.
+    const uint8_t chunk[] = {9, 23, 2, 6, 0, 0, 0x80, 0x3f,
+                             9, 23, 2, 8, 0, 0, 0,    0};
+    sample.insert(sample.end(), chunk, chunk + sizeof(chunk));
+  }
+  const char* codec = "huffman";
+  std::vector<uint8_t> packed;
+  std::vector<uint8_t> unpacked;
+  if (g_scene_v1->zstd_packets) {
+    codec = "zstd";
+    packed = g_scene_v1->zstd_packets->compress(sample);
+    unpacked = g_scene_v1->zstd_packets->decompress(packed);
+  } else {
+    packed = g_scene_v1->huffman->compress(sample);
+    unpacked = g_scene_v1->huffman->decompress(packed);
+  }
+  if (unpacked != sample) {
+    throw Exception("packet compression round-trip mismatch");
+  }
+  return Py_BuildValue("{s:s,s:n,s:n}", "codec", codec, "raw",
+                       static_cast<Py_ssize_t>(sample.size()), "compressed",
+                       static_cast<Py_ssize_t>(packed.size()));
+  BA_PYTHON_CATCH;
+}
+
+static PyMethodDef PyPacketCompressionSelftestDef = {
+    "packet_compression_selftest",  // name
+    PyPacketCompressionSelftest,    // method
+    METH_VARARGS,                   // flags
+
+    "packet_compression_selftest() -> dict\n"
+    "\n"
+    "(internal)\n"
+    "\n"
+    "Round-trip a sample packet through the active packet codec and\n"
+    "return {'codec', 'raw', 'compressed'}; raises if the round trip\n"
+    "fails. For checking a platform's zstd link at runtime.",
+};
 
 auto PythonMethodsNetworking::GetMethods() -> std::vector<PyMethodDef> {
   return {
+      PySetPacketCompressionDictDef,
+      PyPacketCompressionSelftestDef,
       PyHaveConnectedClientsDef,
-      PyEndHostScanningDef,
-      PyHostScanCycleDef,
+      PyPlayerSpecDisplayStringDef,
       PySetMasterServerSourceDef,
       PyGetGamePortDef,
       PyDisconnectFromHostDef,
       PyDisconnectClientDef,
       PyGetClientPublicDeviceUUIDDef,
       PyGetClientPingDef,
-      PyGetClientIPDef,
+      PyHostUISendToClientDef,
+      PyHostUISendToHostDef,
       PyGetConnectionToHostInfoDef,
       PyGetConnectionToHostInfo2Def,
       PyClientInfoQueryResponseDef,
@@ -982,17 +1219,19 @@ auto PythonMethodsNetworking::GetMethods() -> std::vector<PyMethodDef> {
       PySetPublicPartyPublicAddressIPV4Def,
       PySetPublicPartyPublicAddressIPV6Def,
       PySetAuthenticateClientsDef,
-      PySetAdminsDef,
-      PySetEnableDefaultKickVotingDef,
+      PySetHostingAssetPackagesDef,
+      PySetHostPasswordDef,
       PySetPublicPartyMaxSizeDef,
       PySetPublicPartyQueueEnabledDef,
       PyGetPublicPartyMaxSizeDef,
       PySetPublicPartyStatsURLDef,
       PySetPublicPartyNameDef,
+      PySetHostAllowFavoritesDef,
       PySetPublicPartyEnabledDef,
       PyGetPublicPartyEnabledDef,
       PyChatMessageDef,
       PyGetChatMessagesDef,
+      PyGetChatMessageSendersDef,
   };
 }
 

@@ -7,6 +7,7 @@
 #include "ballistica/base/input/device/input_device.h"
 #include "ballistica/base/logic/logic.h"
 #include "ballistica/base/python/base_python.h"
+#include "ballistica/base/python/class/python_class_lang_str.h"
 #include "ballistica/scene_v1/support/scene_v1_input_device_delegate.h"
 #include "ballistica/shared/foundation/event_loop.h"
 #include "ballistica/shared/generic/utils.h"
@@ -343,6 +344,57 @@ auto PythonClassInputDevice::GetPlayerProfiles(PythonClassInputDevice* self)
   BA_PYTHON_CATCH;
 }
 
+auto PythonClassInputDevice::GetClassicPurchases(PythonClassInputDevice* self)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  SceneV1InputDeviceDelegate* d = self->input_device_delegate_->get();
+  if (!d) {
+    throw Exception(PyExcType::kInputDeviceNotFound);
+  }
+  PyObject* purchases = d->GetClassicPurchases();
+  // Distinguish "unknown" (None) from "owns nothing" (empty list):
+  // a missing or Py_None backing object means the master server
+  // didn't provide a list, so we return None. Only a real list is
+  // propagated.
+  if (purchases == nullptr || purchases == Py_None) {
+    Py_RETURN_NONE;
+  }
+  Py_INCREF(purchases);
+  return purchases;
+  BA_PYTHON_CATCH;
+}
+
+auto PythonClassInputDevice::GetCloudCharacters(PythonClassInputDevice* self)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  SceneV1InputDeviceDelegate* d = self->input_device_delegate_->get();
+  if (!d) {
+    throw Exception(PyExcType::kInputDeviceNotFound);
+  }
+  // Same unknown-vs-empty distinction as get_classic_purchases.
+  PyObject* characters = d->GetCloudCharacters();
+  if (characters == nullptr || characters == Py_None) {
+    Py_RETURN_NONE;
+  }
+  Py_INCREF(characters);
+  return characters;
+  BA_PYTHON_CATCH;
+}
+
+auto PythonClassInputDevice::IsV2Authed(PythonClassInputDevice* self)
+    -> PyObject* {
+  BA_PYTHON_TRY;
+  SceneV1InputDeviceDelegate* d = self->input_device_delegate_->get();
+  if (!d) {
+    throw Exception(PyExcType::kInputDeviceNotFound);
+  }
+  if (d->IsV2Authed()) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  BA_PYTHON_CATCH;
+}
+
 auto PythonClassInputDevice::GetV1AccountName(PythonClassInputDevice* self,
                                               PyObject* args, PyObject* keywds)
     -> PyObject* {
@@ -424,31 +476,10 @@ auto PythonClassInputDevice::GetButtonName(PythonClassInputDevice* self,
     throw Exception(PyExcType::kInputDeviceNotFound);
   }
 
-  // Ask the input-device for the button name.
-  std::string bname = d->input_device().GetButtonName(id);
-
-  // If this doesn't appear to be lstr json itself, convert it to that.
-  if (bname.length() < 1 || bname.c_str()[0] != '{') {
-    Utils::StringReplaceAll(&bname, "\"", "\\\"");
-    bname = R"({"v":")" + bname + "\"}";
-  }
-  PythonRef args2(Py_BuildValue("(s)", bname.c_str()), PythonRef::kSteal);
-  PythonRef results = g_base->python->objs()
-                          .Get(base::BasePython::ObjID::kLstrFromJsonCall)
-                          .Call(args2);
-  if (!results.exists()) {
-    g_core->logging->Log(
-        LogName::kBa, LogLevel::kError,
-        "Error creating Lstr from raw button name: '" + bname + "'");
-    PythonRef args3(Py_BuildValue("(s)", "?"), PythonRef::kSteal);
-    results = g_base->python->objs()
-                  .Get(base::BasePython::ObjID::kLstrFromJsonCall)
-                  .Call(args3);
-  }
-  if (!results.exists()) {
-    throw Exception("Internal error creating Lstr.");
-  }
-  return results.NewRef();
+  // Ask the input-device for the button name. It hands back a native
+  // language-string, so we mint a babase.LangStr wrapper around it
+  // directly -- no json round-trip through Python.
+  return base::PythonClassLangStr::Create(d->input_device().GetButtonName(id));
 
   BA_PYTHON_CATCH;
 }
@@ -474,7 +505,7 @@ PyMethodDef PythonClassInputDevice::tp_methods[] = {
      "still present.\n"},
     {"get_button_name", (PyCFunction)GetButtonName,
      METH_VARARGS | METH_KEYWORDS,  // NOLINT (signed bitwise ops)
-     "get_button_name(button_id: int) -> babase.Lstr\n"
+     "get_button_name(button_id: int) -> babase.LangStr\n"
      "\n"
      "Given a button ID, return a human-readable name for that key/button.\n"
      "\n"
@@ -502,6 +533,42 @@ PyMethodDef PythonClassInputDevice::tp_methods[] = {
      "(can be used to get account names for remote players)"},
     {"get_player_profiles", (PyCFunction)GetPlayerProfiles, METH_NOARGS,
      "get_player_profiles() -> dict\n"
+     "\n"
+     "(internal)"},
+    {"get_cloud_characters", (PyCFunction)GetCloudCharacters, METH_NOARGS,
+     "get_cloud_characters() -> list[str] | None\n"
+     "\n"
+     "Return this device's account's cloud profiles, each as one\n"
+     "cloud-composed character json string, as provided by the\n"
+     "master server via v2-auth.\n"
+     "\n"
+     "Returns ``None`` when the master server isn't providing this\n"
+     "data (this device isn't connected via a v2-auth handshake, or\n"
+     "an older master-server version didn't send it), in which case\n"
+     "the lobby falls back to the legacy player profiles.\n"
+     "\n"
+     "(internal)"},
+    {"is_v2_authed", (PyCFunction)IsV2Authed, METH_NOARGS,
+     "is_v2_authed() -> bool\n"
+     "\n"
+     "Return whether this is a remote client that joined with v2 auth.\n"
+     "\n"
+     "Its account is then verified by the master server, so names and\n"
+     "icons that come with it (its account, its profiles) can be shown\n"
+     "as they are. Always ``False`` for local devices."},
+    {"get_classic_purchases", (PyCFunction)GetClassicPurchases, METH_NOARGS,
+     "get_classic_purchases() -> list[str] | None\n"
+     "\n"
+     "Return classic-inventory purchase legacy-ids owned by this\n"
+     "device's account, as provided by the master server.\n"
+     "\n"
+     "Returns ``None`` when the master server isn't providing this\n"
+     "data — e.g. when this device isn't connected via a v2-auth\n"
+     "handshake, when an older master-server version didn't send\n"
+     "it, or when the account has no classic-inventory record.\n"
+     "Callers should treat ``None`` as 'unknown', not as\n"
+     "'owns nothing'; an empty list is the correct way to\n"
+     "represent 'owns nothing'.\n"
      "\n"
      "(internal)"},
     {nullptr}};  // namespace ballistica

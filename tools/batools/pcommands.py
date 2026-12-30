@@ -2,8 +2,6 @@
 #
 """A nice collection of ready-to-use pcommands for this package."""
 
-from __future__ import annotations
-
 # Note: import as little as possible here at the module level to
 # keep launch times fast for small snippets.
 import sys
@@ -17,8 +15,6 @@ def prune_includes() -> None:
     Pass --commit to actually modify files.
     """
     from batools.pruneincludes import Pruner
-
-    pcommand.disallow_in_batch()
 
     args = sys.argv.copy()[2:]
     commit = False
@@ -38,8 +34,6 @@ def resize_image() -> None:
     import os
     import subprocess
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) != 6:
         raise RuntimeError('Expected 5 args.')
     width = int(sys.argv[2])
@@ -51,8 +45,12 @@ def resize_image() -> None:
     if not src.endswith('.png'):
         raise RuntimeError(f'src must be a png; got "{src}"')
     print('Creating: ' + os.path.basename(dst), file=sys.stderr)
+    # ImageMagick 7 names its tool 'magick' and warns on every use of
+    # the old 'convert'; ImageMagick 6 only has 'convert'. Use whichever
+    # this machine has, preferring the new name.
     subprocess.run(
-        f'convert "{src}" -resize {width}x{height} "{dst}"',
+        f'$(command -v magick || command -v convert)'
+        f' "{src}" -resize {width}x{height} "{dst}"',
         shell=True,
         check=True,
     )
@@ -71,8 +69,6 @@ def check_clean_safety() -> None:
     from efro.error import CleanError
 
     import efrotools.pcommands
-
-    pcommand.disallow_in_batch()
 
     ignorevar = 'BA_IGNORE_CLEAN_SAFETY_CHECK'
     if os.environ.get(ignorevar) == '1':
@@ -105,8 +101,6 @@ def archive_old_builds() -> None:
     """
     import batools.build
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) < 3:
         raise RuntimeError('Invalid arguments.')
     ssh_server = sys.argv[2]
@@ -129,8 +123,6 @@ def lazy_increment_build() -> None:
     from efro.error import CleanError
     from efrotools.util import get_files_hash
     from efrotools.code import get_code_filenames
-
-    pcommand.disallow_in_batch()
 
     if sys.argv[2:] not in [[], ['--update-hash-only']]:
         raise CleanError('Invalid arguments')
@@ -161,45 +153,6 @@ def lazy_increment_build() -> None:
             outfile.write(codehash)
 
 
-def get_master_asset_src_dir() -> None:
-    """Print master-asset-source dir for this repo."""
-    import socket
-    import os
-
-    pcommand.disallow_in_batch()
-
-    hostname = socket.gethostname()
-
-    master_assets_dir = '/Users/ericf/Documents/ballisticakit_master_assets'
-    dummy_dir = '/__DUMMY_MASTER_SRC_DISABLED_PATH__'
-
-    # Only apply this on my primary setup.
-    # if os.path.exists(master_assets_dir) and os.path.exists('.git'):
-    if os.path.exists(master_assets_dir) and hostname == 'MacBook-Fro.local':
-        # Ok, for now lets simply use our hard-coded master-src
-        # path if we're on master in and not otherwise.  Should
-        # probably make this configurable.
-        # output = subprocess.check_output(
-        #     ['git', 'status', '--branch', '--porcelain']
-        # ).decode()
-
-        # Also compare repo name to split version of itself to
-        # see if we're outside of core (filtering will cause mismatch if so).
-        # pylint: disable=useless-suppression
-        # pylint: disable=simplifiable-condition
-        # pylint: disable=condition-evals-to-constant
-        # if (
-        #     'origin/main' in output.splitlines()[0]
-        #     and 'ballistica' + 'kit' == 'ballisticakit'
-        # ):
-        # We seem to be in master in core repo; lets do it.
-        print(master_assets_dir)
-        return
-
-    # Still need to supply dummy path for makefile if not..
-    print(dummy_dir)
-
-
 def androidaddr() -> None:
     """Return the source file location for an android program-counter.
 
@@ -207,8 +160,6 @@ def androidaddr() -> None:
     """
     import batools.android
     from efro.error import CleanError
-
-    pcommand.disallow_in_batch()
 
     if len(sys.argv) != 5:
         raise CleanError(
@@ -228,8 +179,6 @@ def push_ipa() -> None:
     from efro.util import extract_arg
     import efrotools.ios
 
-    pcommand.disallow_in_batch()
-
     args = sys.argv[2:]
     signing_config = extract_arg(args, '--signing-config')
 
@@ -245,8 +194,6 @@ def printcolors() -> None:
     """Print all colors available in efro.terminals.TerminalColor."""
     from efro.error import CleanError
     from efro.terminal import TerminalColor, Clr
-
-    pcommand.disallow_in_batch()
 
     if Clr.RED == '':
         raise CleanError('Efro color terminal output is disabled.')
@@ -270,26 +217,24 @@ def printcolors() -> None:
 
 def python_version_android_base() -> None:
     """Print built Python base version."""
-    from efrotools.pybuild import PY_VER_ANDROID
+    # Source of truth is the new in-tree build script. Legacy
+    # PY_VER_ANDROID in efrotools.pybuild is for the old pipeline
+    # (build_android / patch flow) and is not what active builds
+    # consume.
+    from efrotools.python_build_android import PY_VER
 
-    pcommand.disallow_in_batch()
-
-    print(PY_VER_ANDROID, end='')
+    print(PY_VER, end='')
 
 
 def python_version_android() -> None:
     """Print Android embedded Python version."""
-    from efrotools.pybuild import PY_VER_EXACT_ANDROID
+    from efrotools.python_build_android import PY_VER_EXACT
 
-    pcommand.disallow_in_batch()
-
-    print(PY_VER_EXACT_ANDROID, end='')
+    print(PY_VER_EXACT, end='')
 
 
 def python_build_android_old() -> None:
     """Build an embeddable Python lib for Android (old pipeline)."""
-
-    pcommand.disallow_in_batch()
 
     _python_build_android_old(debug=False)
 
@@ -297,15 +242,11 @@ def python_build_android_old() -> None:
 def python_android_build() -> None:
     """Build Android Python lib using new in-tree build script."""
 
-    pcommand.disallow_in_batch()
-
     _python_build_android(debug=False)
 
 
 def python_android_build_debug() -> None:
     """Build Android Python lib using new in-tree script (debug)."""
-
-    pcommand.disallow_in_batch()
 
     _python_build_android(debug=True)
 
@@ -314,8 +255,6 @@ def _python_build_android(debug: bool) -> None:
     import os
     from efro.error import CleanError
     from efrotools import python_build_android as _python_build_android_mod
-
-    pcommand.disallow_in_batch()
 
     os.chdir(pcommand.PROJROOT)
     archs = ('arm', 'arm64', 'x86', 'x86_64')
@@ -332,7 +271,6 @@ def _python_build_android(debug: bool) -> None:
 def static_dependencies_build_debug() -> None:
     """Build static dependencies for Android and Apple platforms."""
 
-    pcommand.disallow_in_batch()
     _static_dependencies_build(debug=True)
 
 
@@ -343,8 +281,6 @@ def _static_dependencies_build(debug: bool) -> None:
     from efrotools import (
         static_dependencies_build as static_dependencies_build__mod,
     )
-
-    pcommand.disallow_in_batch()
 
     os.chdir(pcommand.PROJROOT)
     archs = ('arm', 'arm64', 'x86', 'x86_64')
@@ -364,8 +300,6 @@ def python_android_gather() -> None:
     """Gather Android Python build into project."""
     from efrotools import python_build_android as _python_build_android_mod
 
-    pcommand.disallow_in_batch()
-
     _python_build_android_mod.gather(str(pcommand.PROJROOT))
 
 
@@ -374,8 +308,6 @@ def python_build_apple() -> None:
     import os
     from efro.error import CleanError
     from efrotools import python_build_apple as _python_build_apple_mod
-
-    pcommand.disallow_in_batch()
 
     slices = _python_build_apple_mod.SLICES
     if len(sys.argv) != 3 or sys.argv[2] not in slices:
@@ -389,16 +321,63 @@ def python_apple_gather() -> None:
     import os
     from efrotools import python_build_apple as _python_build_apple_mod
 
-    pcommand.disallow_in_batch()
-
     os.chdir(pcommand.PROJROOT)
     _python_build_apple_mod.gather(str(pcommand.PROJROOT))
 
 
+def angle_apple_test_build() -> None:
+    """Build all Apple ANGLE xcframeworks at the cheap 'test' variant.
+
+    For CI / exercising the gn build pipeline -- optimization doesn't matter.
+    Lazily reuses an existing checkout under build/angle-apple/ (incremental
+    sync), builds mac/iOS/tvOS plus the macOS debug-validation variant, and
+    assembles .xcframeworks into build/angle-apple/artifacts/. Self-contained
+    (depot_tools fetches a hermetic clang/gn/ninja); needs Xcode + system git.
+    Follow with 'make angle-apple-gather' to install into the source tree.
+    """
+    import os
+    from batools import buildangleapple
+
+    os.chdir(pcommand.PROJROOT)
+    buildangleapple.test_build(str(pcommand.PROJROOT))
+
+
+def angle_apple_build() -> None:
+    """Build shipping-tier Apple ANGLE xcframeworks from scratch.
+
+    Always starts clean and builds the optimized 'release' variant
+    (is_official_build -> ThinLTO + stripped binaries + bundled dSYMs) plus the
+    macOS debug-validation xcframeworks, assembling into
+    build/angle-apple/artifacts/. Self-contained under build/angle-apple/; needs
+    Xcode + system git. Follow with 'make angle-apple-gather' to install.
+
+    Pass '--assemble-only' to skip the rebuild and just (re)assemble the
+    xcframeworks from the existing build/angle-apple/checkout/out slices --
+    for re-emitting after an assembly-logic change without a full build.
+    """
+    import os
+    from batools import buildangleapple
+
+    assemble_only = '--assemble-only' in sys.argv
+    os.chdir(pcommand.PROJROOT)
+    buildangleapple.build(str(pcommand.PROJROOT), assemble_only=assemble_only)
+
+
+def angle_apple_gather() -> None:
+    """Install assembled Apple ANGLE xcframeworks into the source tree.
+
+    Copies build/angle-apple/artifacts/ into src/external/angle-apple (normal
+    set + headers) and src/external/angle-apple-debug (macOS debug set).
+    """
+    import os
+    from batools import buildangleapple
+
+    os.chdir(pcommand.PROJROOT)
+    buildangleapple.gather(str(pcommand.PROJROOT))
+
+
 def python_build_android_old_debug() -> None:
     """Build embeddable Android Python lib (old pipeline, debug ver)."""
-
-    pcommand.disallow_in_batch()
 
     _python_build_android_old(debug=True)
 
@@ -407,8 +386,6 @@ def _python_build_android_old(debug: bool) -> None:
     import os
     from efro.error import CleanError
     from efrotools import pybuild
-
-    pcommand.disallow_in_batch()
 
     os.chdir(pcommand.PROJROOT)
     archs = ('arm', 'arm64', 'x86', 'x86_64')
@@ -427,8 +404,6 @@ def python_android_patch_old() -> None:
     import os
     from efrotools import pybuild
 
-    pcommand.disallow_in_batch()
-
     os.chdir(sys.argv[2])
     pybuild.android_patch()
 
@@ -436,8 +411,6 @@ def python_android_patch_old() -> None:
 def python_android_patch_ssl_old() -> None:
     """Patches Python ssl to prep for building for Android (old pipeline)."""
     from efrotools import pybuild
-
-    pcommand.disallow_in_batch()
 
     pybuild.android_patch_ssl()
 
@@ -450,8 +423,6 @@ def python_gather() -> None:
     import os
     from efrotools import pybuild
 
-    pcommand.disallow_in_batch()
-
     os.chdir(pcommand.PROJROOT)
     pybuild.gather(do_android=True)
 
@@ -460,8 +431,6 @@ def python_gather_android_old() -> None:
     """python_gather but only android bits (old pipeline)."""
     import os
     from efrotools import pybuild
-
-    pcommand.disallow_in_batch()
 
     os.chdir(pcommand.PROJROOT)
     pybuild.gather(do_android=True)
@@ -472,16 +441,12 @@ def python_winprune() -> None:
     import os
     from efrotools import pybuild
 
-    pcommand.disallow_in_batch()
-
     os.chdir(pcommand.PROJROOT)
     pybuild.winprune()
 
 
 def capitalize() -> None:
     """Print args capitalized."""
-
-    pcommand.disallow_in_batch()
 
     print(' '.join(w.capitalize() for w in sys.argv[2:]), end='')
 
@@ -496,11 +461,9 @@ def upper() -> None:
 
 def efrocache_update() -> None:
     """Build & push files to efrocache for public access."""
-    from efrotools.efrocache import update_cache
+    from efrotools.efrocachepublish import update_cache
 
-    pcommand.disallow_in_batch()
-
-    makefile_dirs = ['', 'src/assets', 'src/resources', 'src/meta']
+    makefile_dirs = ['', 'src/assets', 'src/resources', 'src/codegen']
     update_cache(makefile_dirs)
 
 
@@ -520,13 +483,9 @@ def efrocache_get() -> None:
 def warm_start_asset_build() -> None:
     """Prep asset builds to run faster."""
     import os
-    import subprocess
-    from pathlib import Path
 
     from efrotools.project import getprojectconfig
     from efro.error import CleanError
-
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
     if len(args) != 1:
@@ -540,17 +499,10 @@ def warm_start_asset_build() -> None:
 
         os.chdir(pcommand.PROJROOT)
         warm_start_cache(cachetype)
-    else:
-        # For internal builds we don't use efrocache but we do use an
-        # internal build cache. Download an initial cache/etc. if need be.
-        subprocess.run(
-            [
-                str(Path(pcommand.PROJROOT, 'tools/pcommand')),
-                'convert_util',
-                '--init-asset-cache',
-            ],
-            check=True,
-        )
+
+    # In the internal repo there's currently nothing to warm up; the old
+    # convert cache went away when converted asset kinds (textures, audio,
+    # meshes) moved to asset-packages.
 
 
 def gen_docs_sphinx() -> None:
@@ -564,8 +516,6 @@ def checkenv() -> None:
     """Check for tools necessary to build and run the app."""
     import batools.build
 
-    pcommand.disallow_in_batch()
-
     batools.build.checkenv()
 
 
@@ -576,7 +526,6 @@ def prefab_platform() -> None:
     from batools.build import PrefabPlatform
 
     # Platform determination uses env vars; won't work in batch.
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
     if len(args) != 0:
@@ -600,7 +549,6 @@ def ensure_prefab_platform() -> None:
     from batools.build import PrefabPlatform
 
     # Platform determination uses env vars; won't work in batch.
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
     if len(args) != 1:
@@ -622,7 +570,6 @@ def prefab_run_var() -> None:
     from batools.build import PrefabPlatform
 
     # Platform determination uses env vars; won't work in batch.
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
     if len(args) != 1:
@@ -641,7 +588,6 @@ def prefab_binary_path() -> None:
     from batools.build import PrefabPlatform, PrefabTarget
 
     # Platform determination uses env vars; won't work in batch.
-    pcommand.disallow_in_batch()
 
     if len(sys.argv) != 3:
         options = ', '.join(t.value for t in PrefabTarget)
@@ -695,7 +641,6 @@ def make_prefab() -> None:
     from batools.build import PrefabPlatform, PrefabTarget
 
     # Platform determination uses env vars; won't work in batch.
-    pcommand.disallow_in_batch()
 
     if len(sys.argv) != 3:
         raise RuntimeError('Expected one argument')
@@ -723,7 +668,6 @@ def lazybuild() -> None:
 
     # This command is not a good candidate for batch since it can be
     # long running and prints various stuff throughout the process.
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
 
@@ -747,8 +691,6 @@ def logcat() -> None:
     from efro.terminal import Clr
     from efro.error import CleanError
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) != 4:
         raise CleanError('Expected 2 args')
     adb = sys.argv[2]
@@ -767,7 +709,6 @@ def logcat() -> None:
 
 
 def _camel_case_split(string: str) -> list[str]:
-    pcommand.disallow_in_batch()
 
     words = [[string[0]]]
     for char in string[1:]:
@@ -780,18 +721,62 @@ def _camel_case_split(string: str) -> list[str]:
 
 def efro_gradle() -> None:
     """Calls ./gradlew with some extra magic."""
+    import os
     import subprocess
     from efro.terminal import Clr
     from efrotools.android import filter_gradle_file
-
-    pcommand.disallow_in_batch()
+    from batools.build import in_claude_sandbox
 
     args = ['./gradlew'] + sys.argv[2:]
+    in_sandbox = in_claude_sandbox()
+
+    # The gradle task being run (the last non-option arg), which decides
+    # which ``EFRO_IF`` sections of the build file get enabled below.
+    # Captured BEFORE we append any options of our own: reading it off
+    # ``args[-1]`` afterwards saw our own '--offline' instead of the
+    # task, so every sandboxed google build silently ran with the
+    # google-services + crashlytics plugins left out (shipping an .aab
+    # with no Firebase config) and symbol pushes failed with "task not
+    # found" (caught 2026-10-05).
+    target = next((a for a in reversed(args[1:]) if not a.startswith('-')), '')
+
+    # Under Claude Code's sandbox, all network egress is forced through
+    # an authenticating proxy that the JVM/Gradle won't use, so any
+    # dependency or Gradle-distribution *download* fails. Force
+    # --offline so the build relies solely on the already-warmed Gradle
+    # caches (populated by normal, unsandboxed builds). No-op outside
+    # the sandbox, where nothing sets these env vars.
+    forced_offline = False
+    if in_sandbox and '--offline' not in args:
+        args.append('--offline')
+        forced_offline = True
+        print(
+            f'{Clr.YLW}efro_gradle: sandbox detected -- adding --offline'
+            ' (Gradle cannot reach the network through the sandbox'
+            ' proxy); dependencies must already be cached by a prior'
+            f' unsandboxed build.{Clr.RST}',
+            flush=True,
+        )
+
+    # Likewise never leave a Gradle daemon behind from the sandbox. A
+    # daemon inherits the sandbox it was started in (no DNS, no
+    # network) and lives on for hours, and later builds, including
+    # unsandboxed ones in a normal terminal, reuse any compatible
+    # daemon; theirs then fail too, with "nodename nor servname
+    # provided" for every repository host (hit 2026-11-20). Fix for an
+    # already-poisoned daemon: ./gradlew --stop outside the sandbox.
+    if in_sandbox and '--no-daemon' not in args:
+        args.append('--no-daemon')
+
     print(f'{Clr.BLU}Running gradle with args:{Clr.RST} {args}.', flush=True)
     enabled_tags: set[str] = {'true'}
-    target_words = [w.lower() for w in _camel_case_split(args[-1])]
+    target_words = [w.lower() for w in _camel_case_split(target)]
     if 'google' in target_words:
-        enabled_tags = {'google', 'crashlytics'}
+        # Augment rather than replace; otherwise we lose the 'true'
+        # tag and the single-arch flavor declarations (arm/arm64/
+        # x86/x86_64, gated by ``// EFRO_IF true``) stay commented
+        # out — breaking ANDROID_MODE!=prod for google builds.
+        enabled_tags |= {'google', 'crashlytics'}
     prev_suffix = 'efro_gradle_prev'
 
     buildfilename = 'BallisticaKit/build.gradle'
@@ -806,8 +791,29 @@ def efro_gradle() -> None:
 
     filter_gradle_file(buildfilename, enabled_tags)
 
+    # A JAVA_HOME naming a JDK this machine doesn't have (e.g. Android
+    # Studio's on a Mac without Studio, inherited from a stale shell)
+    # makes gradlew refuse to start; fall back to one that exists.
+    env = dict(os.environ)
+    java_home = env.get('JAVA_HOME')
+    if java_home is not None and not os.path.isdir(java_home):
+        for candidate in (
+            '/Applications/Android Studio.app/Contents/jbr/Contents/Home',
+            '/opt/homebrew/opt/openjdk@21',
+            '/opt/homebrew/opt/openjdk',
+            '/usr/lib/jvm/java-17-openjdk-amd64',
+        ):
+            if os.path.isdir(candidate):
+                print(
+                    f'{Clr.YLW}efro_gradle: JAVA_HOME {java_home!r} does'
+                    f' not exist; using {candidate!r}.{Clr.RST}',
+                    flush=True,
+                )
+                env['JAVA_HOME'] = candidate
+                break
+
     try:
-        subprocess.run(args, check=True)
+        subprocess.run(args, check=True, env=env)
         errored = False
     except BaseException:
         errored = True
@@ -818,6 +824,17 @@ def efro_gradle() -> None:
     )
 
     if errored:
+        if forced_offline:
+            print(
+                f'{Clr.RED}efro_gradle: build failed in sandbox-forced'
+                ' offline mode. If the error above says "No cached'
+                ' version ... available for offline mode" (or shows a'
+                ' failed distribution download), a dependency or the'
+                ' Gradle distribution is not cached -- run this build'
+                " once OUTSIDE Claude's sandbox to warm the cache, then"
+                f' retry.{Clr.RST}',
+                flush=True,
+            )
         sys.exit(1)
 
 
@@ -825,8 +842,6 @@ def stage_build() -> None:
     """Stage assets for a build."""
     import batools.staging
     from efro.error import CleanError
-
-    pcommand.disallow_in_batch()
 
     try:
         batools.staging.stage_build(
@@ -856,8 +871,6 @@ def update_project() -> None:
     import os
     from batools.project import ProjectUpdater
 
-    pcommand.disallow_in_batch()
-
     check = '--check' in sys.argv
     fix = '--fix' in sys.argv
 
@@ -879,8 +892,6 @@ def cmake_prep_dir() -> None:
     from efro.error import CleanError
     import batools.build
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) != 3:
         raise CleanError('Expected 1 arg (dir name)')
     dirname = sys.argv[2]
@@ -892,31 +903,14 @@ def cmake_prep_dir() -> None:
 def gen_binding_code() -> None:
     """Generate a binding_foo.inc file."""
     from efro.error import CleanError
-    import batools.metabuild
-
-    pcommand.disallow_in_batch()
+    import batools.codegenbuild
 
     if len(sys.argv) != 4:
         raise CleanError('Expected 2 args (srcfile, dstfile)')
     inpath = sys.argv[2]
     outpath = sys.argv[3]
-    batools.metabuild.gen_binding_code(str(pcommand.PROJROOT), inpath, outpath)
-
-
-def gen_flat_data_code() -> None:
-    """Generate a C++ include file from a Python file."""
-    from efro.error import CleanError
-    import batools.metabuild
-
-    pcommand.disallow_in_batch()
-
-    if len(sys.argv) != 5:
-        raise CleanError('Expected 3 args (srcfile, dstfile, varname)')
-    inpath = sys.argv[2]
-    outpath = sys.argv[3]
-    varname = sys.argv[4]
-    batools.metabuild.gen_flat_data_code(
-        str(pcommand.PROJROOT), inpath, outpath, varname
+    batools.codegenbuild.gen_binding_code(
+        str(pcommand.PROJROOT), inpath, outpath
     )
 
 
@@ -924,54 +918,31 @@ def genchangelog() -> None:
     """Gen a pretty html changelog."""
     from batools.changelog import generate
 
-    pcommand.disallow_in_batch()
-
     generate(projroot=str(pcommand.PROJROOT))
-
-
-def get_changelog() -> None:
-    """Print the changelog for a specified version"""
-    from efro.error import CleanError
-    from efro.terminal import Clr
-
-    from batools.changelog import get_version_changelog
-
-    pcommand.disallow_in_batch()
-
-    args = pcommand.get_args()
-    if len(args) != 1:
-        raise CleanError('Expected 1 arg: version')
-    version_str = args[0]
-
-    changelog_list = get_version_changelog(
-        version=version_str, projroot=str(pcommand.PROJROOT)
-    )
-    print(f'{Clr.BLD}Changelog for version ' f'{version_str}:{Clr.RST}\n')
-    for entry in changelog_list:
-        print(f'{Clr.CYN}-{Clr.RST} {entry}')
 
 
 def android_sdk_utils() -> None:
     """Wrangle android sdk stuff."""
     from batools.androidsdkutils import run
 
-    pcommand.disallow_in_batch()
-
     run(projroot=str(pcommand.PROJROOT), args=sys.argv[2:])
 
 
-def gen_python_enums_module() -> None:
-    """Update our procedurally generated python enums."""
-    from batools.enumspython import generate
+def gen_cpp_enums() -> None:
+    """Generate C++ enums from a module of Python ones.
 
-    pcommand.disallow_in_batch()
+    Takes the Python source file and the header to write (see
+    :mod:`batools.cpp_enums`).
+    """
+    from efro.error import CleanError
+    from batools.cpp_enums import write_cpp
 
     if len(sys.argv) != 4:
-        raise RuntimeError('Expected infile and outfile args.')
-    generate(
+        raise CleanError('Expected infile and outfile args.')
+    write_cpp(
+        src_path=sys.argv[2],
+        out_path=sys.argv[3],
         projroot=str(pcommand.PROJROOT),
-        infilename=sys.argv[2],
-        outfilename=sys.argv[3],
     )
 
 
@@ -980,18 +951,36 @@ def gen_dummy_modules() -> None:
     from efro.error import CleanError
     from batools.dummymodule import generate_dummy_modules
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) != 2:
         raise CleanError(f'Expected no args; got {len(sys.argv)-2}.')
 
     generate_dummy_modules(projroot=str(pcommand.PROJROOT))
 
 
+def gen_vanilla_completions() -> None:
+    """Generate a JSON completion index for the vanilla API."""
+    from efro.error import CleanError
+    from batools.vanillacompletions import generate_vanilla_completions
+
+    if len(sys.argv) != 2:
+        raise CleanError(f'Expected no args; got {len(sys.argv) - 2}.')
+
+    generate_vanilla_completions(projroot=str(pcommand.PROJROOT))
+
+
+def gen_check_environment() -> None:
+    """Generate a standalone mypy/pylint check environment."""
+    from efro.error import CleanError
+    from batools.checkenvironment import generate_check_environment
+
+    if len(sys.argv) != 2:
+        raise CleanError(f'Expected no args; got {len(sys.argv) - 2}.')
+
+    generate_check_environment(projroot=str(pcommand.PROJROOT))
+
+
 def version() -> None:
     """Check app versions."""
     from batools.version import run
-
-    pcommand.disallow_in_batch()
 
     run(projroot=str(pcommand.PROJROOT), args=sys.argv[2:])

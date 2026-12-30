@@ -2,6 +2,7 @@
 
 #include "ballistica/core/core.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -11,6 +12,7 @@
 #include "ballistica/core/logging/logging.h"
 #include "ballistica/core/platform/platform.h"
 #include "ballistica/core/python/core_python.h"
+#include "ballistica/shared/foundation/fatal_error_report.h"
 #include "ballistica/shared/foundation/macros.h"
 #include "ballistica/shared/generic/runnable.h"
 
@@ -58,8 +60,9 @@ auto CoreFeatureSet::Import(const CoreConfig* config) -> CoreFeatureSet* {
         // between monolithic and modular.
         std::vector<std::string> argbuffer;
         std::vector<char*> argv = CorePython::FetchPythonArgs(&argbuffer);
-        DoImport_(CoreConfig::ForArgsAndEnvVars(static_cast<int>(argv.size()),
-                                                argv.data()));
+        DoImport_(CoreConfig::ForArgsAndEnvVars(
+            static_cast<int>(argv.size()), argv.data(),
+            Platform::TimeSinceEpochSeconds()));
       } else {
         // Not using Python sys args but we still want to process env vars.
         DoImport_(CoreConfig::ForEnvVars());
@@ -75,7 +78,7 @@ void CoreFeatureSet::DoImport_(const CoreConfig& config) {
   g_core->PostInit_();
 
   // We can't report core import begin since core didn't exist at that point.
-  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kInfo,
+  g_core->logging->Log(LogName::kBaLifecycle, LogLevel::kDebug,
                        "core import end");
 }
 
@@ -97,6 +100,11 @@ void CoreFeatureSet::PostInit_() {
 
   // Should migrate this to classic.
   set_legacy_user_agent_string(platform->GetLegacyUserAgentString());
+
+  // Stamp the modded signals' crash-reporter keys right away, nearly
+  // all of them 'pending', so even an early crash reports what we
+  // didn't know yet rather than nothing.
+  UpdateModdedDebugKeys_();
 
   RunSanityChecks_();
 
@@ -163,21 +171,81 @@ void CoreFeatureSet::ApplyBaEnvConfig() {
   auto appcfg = envcfg.GetAttr("initial_app_config");
   initial_app_config_ = appcfg.NewRef();
 
+  // Snapshot any app-config values that are needed before the app (and
+  // thus base's AppConfig machinery) exists. Currently that is just the
+  // XInput toggle, which has to be known by the time we init SDL. Keep
+  // defaults here synced with the matching entries in
+  // base/support/app_config.cc.
+  app_config_disable_xinput_ =
+      InitialAppConfigBoolValue_(appcfg, "Disable XInput", false);
+
   logging->ApplyBaEnvConfig();
 
+  // The config dir is now known (and log levels are live), so the
+  // fatal-error reporter can defer undeliverable reports there -- and
+  // send any a previous run left behind. The config dir rather than
+  // the cache dir: caches can be purged by the OS (and are deliberately
+  // chaos-deleted in dev builds), and a report must survive until the
+  // next launch.
+  SetPendingFatalReportDir(ba_env_config_dir_ + "/pending_reports");
+  SubmitPendingFatalReports();
+
+  // Now that configured log levels are live, emit the pyc-prewarm
+  // summary stashed during pre-interpreter bring-up (if any) --
+  // warning level if it reported a failure so real I/O trouble
+  // surfaces, info otherwise.
+  if (!python->pyc_prewarm_summary.empty()) {
+    logging->Log(
+        LogName::kBaLifecycle,
+        python->pyc_prewarm_had_error ? LogLevel::kWarning : LogLevel::kInfo,
+        python->pyc_prewarm_summary);
+    python->pyc_prewarm_summary.clear();
+  }
+
   // Consider app-python-dir to be 'custom' if baenv provided a value for it
-  // AND that value differs from baenv's default.
+  // AND that value differs from where this build's scripts normally live.
+  // That is the platform's wholesale override when there is one (Android
+  // serving scripts from the apk) and baenv's default otherwise; comparing
+  // against baenv's default alone flagged every such build as modded.
   auto standard_app_python_dir =
       envcfg.GetAttr("standard_app_python_dir").ValueAsString();
+  auto app_python_dir_override =
+      platform->GetAppPythonDirectoryMonolithicOverride();
   using_custom_app_python_dir_ =
       ba_env_app_python_dir_.has_value()
-      && *ba_env_app_python_dir_ != standard_app_python_dir;
+      && *ba_env_app_python_dir_
+             != (app_python_dir_override.has_value() ? *app_python_dir_override
+                                                     : standard_app_python_dir);
+  UpdateModdedDebugKeys_();
 
   // As a sanity check, die if the data dir we were given doesn't contain a
-  // 'ba_data' dir.
-  auto fullpath = ba_env_data_dir_ + BA_DIRSLASH + "ba_data";
-  if (!platform->FilePathExists(fullpath)) {
-    FatalError("ba_data directory not found at '" + fullpath + "'.");
+  // 'ba_data' dir — except on platforms serving bundled assets directly
+  // out of an archive (the apk on Android), where ba_data legitimately
+  // has no on-disk presence.
+  if (!platform->GetBundledAssetsArchiveInfo().has_value()) {
+    auto fullpath = ba_env_data_dir_ + BA_DIRSLASH + "ba_data";
+    if (!platform->FilePathExists(fullpath)) {
+      FatalError("ba_data directory not found at '" + fullpath + "'.");
+    }
+  }
+}
+
+auto CoreFeatureSet::InitialAppConfigBoolValue_(const PythonRef& cfg,
+                                                const char* name,
+                                                bool default_value) -> bool {
+  auto val = cfg.DictGetItem(name);
+  if (!val.exists()) {
+    return default_value;
+  }
+  try {
+    return val.ValueAsBool();
+  } catch (const std::exception&) {
+    // Note that our logging is not fully set up at this point, so this
+    // lands in the early-log buffer and gets drained once it is.
+    logging->Log(
+        LogName::kBa, LogLevel::kError,
+        std::string("Expected a bool value for config value '") + name + "'.");
+    return default_value;
   }
 }
 
@@ -363,6 +431,7 @@ void CoreFeatureSet::UpdateAppTime_() {
 void CoreFeatureSet::StartSuicideTimer(const std::string& action,
                                        millisecs_t delay) {
   if (!started_suicide_) {
+    suicide_deadline_ = Platform::TimeMonotonicMillisecs() + delay;
     new std::thread(WaitThenDie, delay, action);
     started_suicide_ = true;
   }
@@ -397,6 +466,21 @@ void CoreFeatureSet::UnregisterThread() {
   if (i != thread_info_map_.end()) {
     thread_info_map_.erase(i);
   }
+}
+
+auto CoreFeatureSet::OtherRegisteredThreadNames() -> std::vector<std::string> {
+  std::vector<std::string> names;
+  {
+    std::scoped_lock lock(thread_info_map_mutex_);
+    auto current = std::this_thread::get_id();
+    for (auto&& [thread_id, name] : thread_info_map_) {
+      if (thread_id != current) {
+        names.push_back(name);
+      }
+    }
+  }
+  std::sort(names.begin(), names.end());
+  return names;
 }
 
 auto CoreFeatureSet::CurrentThreadName() -> std::string {
@@ -436,6 +520,80 @@ auto CoreFeatureSet::HandOverInitialAppConfig() -> PyObject* {
   auto* out{initial_app_config_};
   initial_app_config_ = nullptr;
   return out;
+}
+
+void CoreFeatureSet::SetUserRanCommands() {
+  if (user_ran_commands_) {
+    return;
+  }
+  user_ran_commands_ = true;
+  UpdateModdedDebugKeys_();
+}
+
+void CoreFeatureSet::SetWorkspacesInUse(bool val) {
+  if (workspaces_in_use_ == val) {
+    return;
+  }
+  workspaces_in_use_ = val;
+  UpdateModdedDebugKeys_();
+}
+
+void CoreFeatureSet::SetWorkspacesStateKnown() {
+  if (workspaces_state_known_) {
+    return;
+  }
+  workspaces_state_known_ = true;
+  UpdateModdedDebugKeys_();
+}
+
+void CoreFeatureSet::SetUserPythonScanResult(bool present) {
+  if (user_python_scan_complete_ && user_python_present_ == present) {
+    return;
+  }
+  user_python_present_ = present;
+  user_python_scan_complete_ = true;
+  UpdateModdedDebugKeys_();
+}
+
+auto CoreFeatureSet::IsUserModified() const -> bool {
+  return user_ran_commands_ || workspaces_in_use_
+         || using_custom_app_python_dir_ || user_python_present_;
+}
+
+auto CoreFeatureSet::ModdedCheckPending() const -> bool {
+  return !IsUserModified()
+         && (!have_ba_env_vals_ || !user_python_scan_complete_
+             || !workspaces_state_known_);
+}
+
+void CoreFeatureSet::UpdateModdedDebugKeys_() {
+  // Key names and values are documented in
+  // docs/design/client-error-reporting.md (Crashlytics section); keep
+  // the two in sync.
+  auto flag = [](bool known, bool val) -> std::string {
+    return known ? (val ? "1" : "0") : "pending";
+  };
+  std::string modded =
+      IsUserModified() ? "1" : (ModdedCheckPending() ? "pending" : "0");
+  const std::pair<const char*, std::string> keys[] = {
+      {"modded", modded},
+      {"rancmds", flag(true, user_ran_commands_)},
+      {"custompy", flag(have_ba_env_vals_, using_custom_app_python_dir_)},
+      {"userpy", flag(user_python_scan_complete_, user_python_present_)},
+      {"workspaces", flag(workspaces_state_known_, workspaces_in_use_)},
+  };
+
+  // Setters can run on different threads (startup config on main,
+  // console commands on logic); the lock keeps the pushed-value cache
+  // and the pushes themselves in order.
+  std::scoped_lock lock(modded_debug_keys_mutex_);
+  for (auto&& [key, val] : keys) {
+    auto& pushed = pushed_modded_debug_keys_[key];
+    if (pushed != val) {
+      pushed = val;
+      platform->SetDebugKey(key, val);
+    }
+  }
 }
 
 }  // namespace ballistica::core

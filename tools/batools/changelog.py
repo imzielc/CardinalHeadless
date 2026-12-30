@@ -6,10 +6,25 @@ import os
 import subprocess
 
 
+def changelog_version(version: str) -> str:
+    """Map a build version to its changelog section version.
+
+    Pre-release suffixes (``1.8.0a1``, ``1.8.0b3``) collapse to their
+    base version (``1.8.0``) so all alphas/betas of a release
+    accumulate in a single changelog section rather than each getting
+    its own.
+    """
+    import re
+
+    return re.sub(r'(a|b)\d+$', '', version)
+
+
 def get_version_changelog(version: str, projroot: str) -> list[str]:
     """Get changelog text for a given version from CHANGELOG.md."""
     import re
     from efro.error import CleanError
+
+    version = changelog_version(version)
 
     changelog_path = os.path.join(projroot, 'CHANGELOG.md')
     if not os.path.exists(changelog_path):
@@ -53,6 +68,34 @@ def get_version_changelog(version: str, projroot: str) -> list[str]:
     changelog_list = entries
 
     return changelog_list
+
+
+def get_changelog_releases(projroot: str) -> list[tuple[str, str, str]]:
+    """Get the versions CHANGELOG.md has sections for, newest first.
+
+    Returns (version, date, heading) tuples, where date is the
+    section's ISO date and heading is the section's heading text (what
+    GitHub derives its anchor from). Old sections whose headings lack a
+    date are skipped.
+    """
+    import re
+    from efro.error import CleanError
+
+    changelog_path = os.path.join(projroot, 'CHANGELOG.md')
+    if not os.path.exists(changelog_path):
+        raise CleanError(f'CHANGELOG.md not found at {changelog_path}')
+
+    with open(changelog_path, 'r', encoding='utf-8') as infile:
+        changelog_content = infile.read()
+
+    return [
+        (match.group(2), match.group(3), match.group(1))
+        for match in re.finditer(
+            r'^###\s+((\d+\.\d+\.\d+)\s+\(.*?(\d{4}-\d{2}-\d{2})\))\s*$',
+            changelog_content,
+            re.MULTILINE,
+        )
+    ]
 
 
 def generate(projroot: str) -> None:

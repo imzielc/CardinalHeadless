@@ -7,8 +7,6 @@ some focused task. This module is a repository of common snippets that can
 be imported into projects' pcommand script for easy reuse.
 """
 
-from __future__ import annotations
-
 import sys
 from typing import TYPE_CHECKING
 
@@ -25,8 +23,6 @@ def with_build_lock() -> None:
 
     import subprocess
 
-    pcommand.disallow_in_batch()
-
     args = sys.argv[2:]
     if len(args) < 2:
         raise CleanError(
@@ -40,8 +36,6 @@ def sortlines() -> None:
     """Sort provided lines. For tidying import lists, etc."""
     from efro.error import CleanError
 
-    pcommand.disallow_in_batch()
-
     if len(sys.argv) != 3:
         raise CleanError('Expected 1 arg.')
     val = sys.argv[2]
@@ -54,8 +48,6 @@ def openal_android_build() -> None:
     from efro.error import CleanError
     from efrotools.openalbuildandroid import build_openal
 
-    pcommand.disallow_in_batch()
-
     args = sys.argv[2:]
     if len(args) != 2:
         raise CleanError(
@@ -66,30 +58,54 @@ def openal_android_build() -> None:
     build_openal(args[0], args[1])
 
 
-def openal_mac_build() -> None:
-    """Build openalsoft for mac."""
-    from efrotools.openalbuildapple import build_openal_mac
+def openal_apple_build() -> None:
+    """Build OpenAL Soft xcframework + mac dylib for Apple platforms.
 
-    pcommand.disallow_in_batch()
+    Re-clones OpenAL Soft at the pinned tag and builds every slice (macOS /
+    iOS / tvOS / visionOS, device + simulator) into build/openal-apple/
+    artifacts. Follow with 'make openal-apple-gather' to install into the
+    source tree.
+    """
+    import os
 
-    build_openal_mac()
+    from efrotools import openalbuildapple
+
+    os.chdir(pcommand.PROJROOT)
+    openalbuildapple.build(str(pcommand.PROJROOT))
 
 
-def openal_mac_gather() -> None:
-    """Gather openalsoft for mac."""
-    from efrotools.openalbuildapple import gather_openal_mac
+def openal_apple_test_build() -> None:
+    """Build the Apple OpenAL Soft artifacts, reusing an existing checkout.
 
-    pcommand.disallow_in_batch()
+    For CI / exercising the pipeline -- lazily reuses build/openal-apple/
+    checkout (incremental). Follow with 'make openal-apple-gather'.
+    """
+    import os
 
-    gather_openal_mac()
+    from efrotools import openalbuildapple
+
+    os.chdir(pcommand.PROJROOT)
+    openalbuildapple.test_build(str(pcommand.PROJROOT))
+
+
+def openal_apple_gather() -> None:
+    """Install assembled Apple OpenAL Soft artifacts into the source tree.
+
+    Copies build/openal-apple/artifacts into src/external/openal-apple (the
+    OpenALSoft.xcframework, the bare macOS dylib, and shared headers).
+    """
+    import os
+
+    from efrotools import openalbuildapple
+
+    os.chdir(pcommand.PROJROOT)
+    openalbuildapple.gather(str(pcommand.PROJROOT))
 
 
 def openal_android_gather() -> None:
     """Gather built opealsoft libs into src."""
     from efro.error import CleanError
     from efrotools.openalbuildandroid import gather
-
-    pcommand.disallow_in_batch()
 
     args = sys.argv[2:]
     if args:
@@ -105,8 +121,6 @@ def pyright() -> None:
     from efro.terminal import Clr
 
     from efro.error import CleanError
-
-    pcommand.disallow_in_batch()
 
     print(f'{Clr.BLU}Running Pyright (experimental)...{Clr.RST}')
     try:
@@ -125,8 +139,6 @@ def build_pcommandbatch() -> None:
 
     import efrotools.pcommandbatch as pcb
 
-    pcommand.disallow_in_batch()
-
     args = pcommand.get_args()
     if len(args) < 2:
         raise CleanError('Expected at least 2 args.')
@@ -143,8 +155,6 @@ def batchserver() -> None:
     from efro.util import extract_arg
 
     import efrotools.pcommandbatch as pcb
-
-    pcommand.disallow_in_batch()
 
     args = pcommand.get_args()
 

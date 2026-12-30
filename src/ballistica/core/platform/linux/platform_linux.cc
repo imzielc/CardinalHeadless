@@ -16,12 +16,37 @@
 #include "ballistica/core/platform/support/platform_pango.h"
 #endif
 
+#include "ballistica/core/platform/support/sdl_message_box.h"
 #include "ballistica/shared/ballistica.h"
 #include "ballistica/shared/foundation/exception.h"
 
 namespace ballistica::core {
 
 PlatformLinux::PlatformLinux() {}
+
+auto PlatformLinux::DoGetConfigDirectoryMonolithicDefault()
+    -> std::optional<std::string> {
+  // Under Flatpak, keep config in the app's own data dir
+  // (~/.var/app/<app-id>) rather than the usual ~/.ballisticakit. That
+  // path is the same inside and outside the sandbox, so dirs we hand to
+  // the desktop (e.g. 'Show Mods Folder' via the OpenURI portal) resolve.
+  auto flatpak_id = GetEnv("FLATPAK_ID");
+  auto home = GetEnv("HOME");
+  if (flatpak_id.has_value() && !flatpak_id->empty() && home.has_value()
+      && !home->empty()) {
+    return *home + "/.var/app/" + *flatpak_id + "/.ballisticakit";
+  }
+  return Platform::DoGetConfigDirectoryMonolithicDefault();
+}
+
+auto PlatformLinux::CanShowBlockingFatalErrorDialog() -> bool {
+  // Linux has no trivial native dialog, so we lean on SDL where present.
+  return g_buildconfig.sdl_build();
+}
+
+void PlatformLinux::BlockingFatalErrorDialog(const std::string& message) {
+  ShowSDLFatalErrorDialog(message);
+}
 
 auto PlatformLinux::DoGetDeviceDescription() -> std::string {
   // Let's look for something pretty like "Ubuntu 20.04", etc.
@@ -107,6 +132,11 @@ std::string PlatformLinux::GetLegacySubplatformName() {
 void PlatformLinux::GetTextBoundsAndWidth(const std::string& text, Rect* r,
                                           float* width) {
   PangoGetTextBoundsAndWidth_(text, r, width);
+}
+
+auto PlatformLinux::DoGetTextLineBreakOffsets(const std::string& text)
+    -> std::vector<int> {
+  return PangoGetTextLineBreakOffsets_(text);
 }
 
 auto PlatformLinux::CreateTextTexture(int width, int height,

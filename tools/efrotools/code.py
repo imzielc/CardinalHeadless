@@ -3,8 +3,6 @@
 # pylint: disable=too-many-lines
 """Functionality for formatting, linting, etc. code."""
 
-from __future__ import annotations
-
 import os
 import sys
 import time
@@ -24,6 +22,38 @@ from efrotools.filecache import FileCache
 
 if TYPE_CHECKING:
     from typing import Any
+
+#: Bumped any time the pylint :class:`FileCache` entry shape changes
+#: so old on-disk caches invalidate cleanly on first new-code run.
+_PYLINT_CACHE_SCHEMA = 'v2-extdeps'
+
+
+def _pylint_cache_key(pylintrc: Path | str) -> str:
+    """Return the key folded into every pylint cache entry's hash.
+
+    Covers everything besides a file's own contents (and its tracked
+    deps) that can change pylint's verdict on it: the rc file, our
+    plugin, and the exact pylint, astroid and Python in use. Without
+    the versions, a dependency upgrade that adds or tightens checks
+    leaves every unchanged file cached as passing under the old
+    rules, so new findings surface only when a file happens to be
+    edited, or on a full run (2026-10: the astroid 4.0 -> 4.3 bump
+    hid three files' findings for days).
+    """
+    from importlib.metadata import version
+
+    from efrotools.util import get_files_hash
+
+    plugin = Path(__file__).parent / 'pylintplugins.py'
+    return ':'.join(
+        [
+            _PYLINT_CACHE_SCHEMA,
+            'pylint-' + version('pylint'),
+            'astroid-' + version('astroid'),
+            sys.version,
+            get_files_hash([pylintrc, plugin]),
+        ]
+    )
 
 
 def format_cpp_str(
@@ -142,6 +172,11 @@ def check_cpplint(projroot: Path, full: bool) -> None:
     filenames = [f for f in filenames if f not in code_blacklist]
     filenames = [f for f in filenames if not f.endswith('.mm')]
 
+    # Nothing to lint; and projects without C++ code needn't have
+    # cpplint installed at all, so don't go asking for its version.
+    if not filenames:
+        return
+
     cachepath = Path(projroot, '.cache/check_cpplint')
     if full and cachepath.exists():
         cachepath.unlink()
@@ -149,7 +184,11 @@ def check_cpplint(projroot: Path, full: bool) -> None:
     cache = FileCache(cachepath)
 
     # Clear out entries and hashes for files that have changed/etc.
-    cache.update(filenames, '')
+    # Keyed on the cpplint version so an upgrade re-checks everything
+    # (see _pylint_cache_key() for why that matters).
+    from importlib.metadata import version
+
+    cache.update(filenames, 'cpplint-' + version('cpplint'))
     dirtyfiles = cache.get_dirty_files()
 
     if dirtyfiles:
@@ -204,6 +243,10 @@ def check_cpplint(projroot: Path, full: bool) -> None:
     )
 
 
+#: Names of dirs holding codegen output (never checked in to git).
+GENERATED_DIR_NAMES = frozenset({'generated', '_generated'})
+
+
 def get_code_filenames(projroot: Path, include_generated: bool) -> list[str]:
     """Return the list of files to lint-check or auto-format.
 
@@ -224,7 +267,7 @@ def get_code_filenames(projroot: Path, include_generated: bool) -> list[str]:
             for fname in files:
                 if any(fname.endswith(ext) for ext in exts):
                     path = os.path.join(root, fname)
-                    if '/mgen/' in path and not include_generated:
+                    if '/generated/' in path and not include_generated:
                         pass
                     else:
                         codefilenames.append(path)
@@ -271,10 +314,20 @@ def format_project_python_files(projroot: Path, full: bool) -> None:
         cachepath.unlink()
 
     cache = FileCache(cachepath)
-    filenames = get_script_filenames(projroot)
 
-    # Calc a config hash so we redo formatting after it changes.
-    confighash = get_string_hash(' '.join(black_base_args(projroot)))
+    # No generated files: formatting can run before codegen (or next to
+    # it under a parallel make), and rewriting codegen output would
+    # dirty the targets that depend on it. Generators that want
+    # formatted output format it themselves.
+    filenames = get_script_filenames(projroot, include_generated=False)
+
+    # Calc a config hash so we redo formatting after it changes (or
+    # after a black upgrade, which can change its output).
+    from importlib.metadata import version
+
+    confighash = get_string_hash(
+        ' '.join(['black-' + version('black'), *black_base_args(projroot)])
+    )
     cache.update(filenames, confighash)
 
     dirtyfiles = cache.get_dirty_files()
@@ -303,15 +356,61 @@ def format_python_str(projroot: Path | str, code: str) -> str:
     if isinstance(projroot, str):
         projroot = Path(projroot)
 
-    cmd = black_base_args(projroot) + ['--code', code]
-    results = subprocess.run(cmd, capture_output=True, check=False)
+    # Feed the code through stdin (black's '-' pseudo-filename) rather
+    # than passing it as a ``--code`` argument. Linux caps a *single*
+    # argv entry at 128k (MAX_ARG_STRLEN = 32 pages, independent of the
+    # much larger total ARG_MAX), and generated sources blow past that
+    # -- an asset-package wrapper is ~250k. With ``--code`` those die at
+    # execve with E2BIG, which surfaced as silently-unformatted
+    # generated wrappers (bamaster's wrappergen logs a warning and falls
+    # back to emitting a line-too-long disable). stdin has no such
+    # limit.
+    cmd = black_base_args(projroot) + ['-']
+    results = subprocess.run(
+        cmd, input=code.encode(), capture_output=True, check=False
+    )
     if results.returncode == 0:
         return results.stdout.decode()
 
-    cmdprint = cmd[:-1] + ['<input text>']
     raise RuntimeError(
-        f'Black command failed: {cmdprint}. stderr: {results.stderr.decode()}'
+        f'Black command failed: {cmd}. stderr: {results.stderr.decode()}'
     )
+
+
+def format_python_files(
+    projroot: Path, filenames: list[str], *, capture: bool = False
+) -> dict[str, Any] | None:
+    """Format a specific list of Python files in place via black.
+
+    Parallel to :func:`pylint_files` and :func:`mypy_files`: the
+    ``filenames`` are exactly what black runs on, no
+    project-config / blacklist filtering applied (callers that
+    want that should pre-filter). No FileCache layer either —
+    black's own internal cache (``--cache``) handles
+    "already-formatted file" skips, and ad-hoc consumers (the
+    workspace-check runner) don't share a stable cache path
+    across runs anyway.
+
+    ``capture=True`` returns a result dict with
+    ``stdout``/``stderr``/``returncode`` and suppresses the raise
+    on non-zero exit, mirroring the capture mode that
+    ``pylint_files`` / ``mypy_files`` callers rely on for
+    programmatic consumption.
+    """
+    cmd = black_base_args(projroot) + filenames
+    if capture:
+        cp = subprocess.run(cmd, capture_output=True, check=False)
+        return {
+            'f': filenames,
+            'stdout': cp.stdout.decode('utf-8', errors='replace'),
+            'stderr': cp.stderr.decode('utf-8', errors='replace'),
+            'returncode': cp.returncode,
+        }
+    if subprocess.run(cmd, check=False).returncode != 0:
+        raise CleanError(
+            f'Black formatting failed for {len(filenames)} file(s).'
+        )
+    return None
 
 
 def _should_include_script(fnamefull: str) -> bool:
@@ -333,8 +432,18 @@ def _should_include_script(fnamefull: str) -> bool:
     return False
 
 
-def get_script_filenames(projroot: Path) -> list[str]:
-    """Return the Python filenames to lint-check or auto-format."""
+def get_script_filenames(
+    projroot: Path, *, include_generated: bool
+) -> list[str]:
+    """Return the project's Python filenames.
+
+    Pass True for ``include_generated`` only from steps that run after
+    codegen and want its output (linting, type checking). Anything that
+    runs as part of ``update``/``update-check`` must pass False: update
+    comes before codegen in the build order, so files under
+    ``generated``/``_generated`` dirs may not exist yet, or may be
+    mid-regeneration when a parallel check run reads them.
+    """
     from efrotools.project import getprojectconfig
 
     proot = f'{projroot}/'
@@ -344,7 +453,9 @@ def get_script_filenames(projroot: Path) -> list[str]:
     if places is None:
         raise RuntimeError('python_source_dirs not declared in config')
     for place in places:
-        for root, _dirs, files in os.walk(os.path.join(projroot, place)):
+        for root, dirs, files in os.walk(os.path.join(projroot, place)):
+            if not include_generated:
+                dirs[:] = [d for d in dirs if d not in GENERATED_DIR_NAMES]
             for fname in files:
                 fnamefull = os.path.join(root, fname)
                 # Skip symlinks (we conceivably operate on the original too)
@@ -366,8 +477,17 @@ def get_script_filenames(projroot: Path) -> list[str]:
     return out
 
 
-def runpylint(projroot: Path, filenames: list[str], extra: bool) -> None:
-    """Run Pylint explicitly on files."""
+def runpylint(
+    projroot: Path,
+    filenames: list[str],
+    extra: bool,
+    output_format: str = 'text',
+) -> None:
+    """Run Pylint explicitly on files.
+
+    ``output_format`` selects ``'text'`` (default human-readable) or
+    ``'json'`` (structured ``json2`` report on stdout).
+    """
 
     pylintrc = Path(projroot, '.pylintrc')
     if not os.path.isfile(pylintrc):
@@ -383,32 +503,179 @@ def runpylint(projroot: Path, filenames: list[str], extra: bool) -> None:
         dirtyfiles=filenames,
         allfiles=None,
         extra=extra,
+        output_format=output_format,
     )
 
 
-def pylint(projroot: Path, full: bool, fast: bool, extra: bool) -> None:
-    """Run Pylint on all scripts in our project (with smart dep tracking)."""
-    from efrotools.util import get_files_hash
-    from efro.terminal import Clr
+def pylint(
+    projroot: Path,
+    full: bool,
+    fast: bool,
+    extra: bool,
+    nocache: bool = False,
+    output_format: str = 'text',
+) -> None:
+    """Run Pylint on all scripts in our project (with smart dep tracking).
+
+    ``nocache=True`` skips the FileCache + dirty-file dep tracking
+    entirely and lints every file every time. Used by the standalone
+    check-environment (which is freshly extracted on each run, so
+    persisted cache state would be meaningless), and any caller
+    where determinism matters more than incremental speed.
+
+    ``output_format='json'`` requests pylint's ``json2`` structured
+    report on stdout. Human-readable progress prints are suppressed
+    in that mode so the JSON stream isn't corrupted.
+
+    Thin wrapper around :func:`pylint_files` that derives the file
+    list from the project root via :func:`get_script_filenames`.
+    Other consumers (e.g. workspace-check runners that lint a
+    specific list of files) should call :func:`pylint_files`
+    directly with explicit ``filenames`` / ``cache_path``.
+    """
+    # pylint: disable=too-many-positional-arguments
 
     pylintrc = Path(projroot, '.pylintrc')
     if not os.path.isfile(pylintrc):
         raise RuntimeError('pylintrc not found where expected')
-    filenames = get_script_filenames(projroot)
+    filenames = get_script_filenames(projroot, include_generated=True)
 
     if any(' ' in name for name in filenames):
         raise RuntimeError('found space in path; unexpected')
     script_blacklist: list[str] = []
     filenames = [f for f in filenames if f not in script_blacklist]
 
-    cachebasename = 'check_pylint_fast' if fast else 'check_pylint'
-    cachepath = Path(projroot, '.cache', cachebasename)
-    if full and cachepath.exists():
-        cachepath.unlink()
-    cache = FileCache(cachepath)
+    cache_path: Path | None
+    if nocache:
+        cache_path = None
+    else:
+        cachebasename = 'check_pylint_fast' if fast else 'check_pylint'
+        cache_path = Path(projroot, '.cache', cachebasename)
+        if full and cache_path.exists():
+            cache_path.unlink()
+    pylint_files(
+        pylintrc,
+        filenames,
+        projroot=projroot,
+        cache_path=cache_path,
+        fast=fast,
+        extra=extra,
+        output_format=output_format,
+    )
+
+
+def pylint_job_count() -> int:
+    """Worker-process count our parallel pylint invocations use.
+
+    Up to 8 cpus if available — capping at 8 since pylint workers
+    are predominantly CPU-bound (astroid parsing + analysis) and
+    additional workers beyond cpu count mostly thrash. Uses the
+    *container-aware* cpu quota (which respects cgroup CPU limits
+    on Cloud Run / Docker / k8s) rather than the host-CPU-count
+    that ``os.cpu_count()`` returns — otherwise a 1-CPU Cloud Run
+    container running on a 16-CPU host would still try to fork 8
+    pylint workers.
+
+    The quota is CEILed, not floored: container quotas are commonly
+    fractional (measured 7.44 on beef's ``--cpu 8`` — Cloud Run holds
+    back a slice for system overhead), and N-workers can never consume
+    more than N whole CPUs of bandwidth, so flooring strands the
+    fractional remainder. One extra CPU-bound worker soaks it; CFS
+    just timeslices each slightly below 100%.
+
+    This is the single definition of the parallelism policy. Note
+    that bamaster's workspace-check runner logs a *mirror* of it
+    (built on ``bamastertask.beefconfig.container_cpu_fraction``,
+    ceiled + capped the same way) because efrotools is dev-tooling
+    and isn't staged into the server image; keep the policies in
+    sync if this changes.
+    """
+    import math
+
+    from efrotools.util import container_aware_cpu_fraction
+
+    return max(1, min(math.ceil(container_aware_cpu_fraction()), 8))
+
+
+def pylint_files(
+    pylintrc: Path | str,
+    filenames: list[str],
+    *,
+    projroot: Path,
+    cache_path: Path | None = None,
+    fast: bool = False,
+    extra: bool = False,
+    output_format: str = 'text',
+    capture: bool = False,
+) -> dict[str, Any] | None:
+    """Lint a specific list of files with optional dep-tracking cache.
+
+    The orchestration layer between callers (which know what to
+    lint and where to cache state) and the inner ``_run_pylint``
+    (which runs pylint itself). Used by:
+
+    - :func:`pylint` — the in-tree ``make pylint`` path, with the
+      cache rooted at ``<projroot>/.cache/check_pylint{_fast}``
+      and file list from :func:`get_script_filenames`.
+    - Workspace-check runners and other dynamic-input callers,
+      with the cache rooted at a consumer-supplied path and an
+      explicit ``filenames`` list.
+
+    Parameters mostly mirror :func:`pylint`:
+
+    - ``cache_path`` — ``None`` for ``nocache`` mode (lint
+      everything every call); a writable path enables the
+      ``FileCache``-backed dirty-dep-tracking layer described in
+      :func:`pylint`'s docstring.
+    - ``projroot`` — currently unused by the cache-apply step
+      (external deps are tracked by resolved path+mtime, not by a
+      projectconfig allowlist); reserved for future use.
+    - ``capture`` — when true, returns the inner result dict
+      (``stdout``, ``msg_status``, etc.) instead of printing to
+      this process's stdout; see the inner ``_run_pylint`` for
+      details.
+
+    Returns the inner-call result dict when ``capture=True`` (with
+    ``stdout``, ``msg_status``, etc.), or ``None`` in text mode.
+    """
+    from efro.terminal import Clr
+
+    # No-cache path: lint everything via the same ``_run_pylint``
+    # used by the cached path. Identical args/jobs/SC_SEM_NSEMS_MAX
+    # shim — only the file-cache + dirty-dep-tracking layer is
+    # skipped.
+    if cache_path is None:
+        if output_format == 'text' and not capture:
+            print(
+                f'{Clr.BLU}Pylint checking'
+                f' {len(filenames)} file(s)...{Clr.RST}',
+                flush=True,
+            )
+        nc_result = _run_pylint(
+            projroot,
+            pylintrc,
+            cache=None,
+            dirtyfiles=filenames,
+            allfiles=None,
+            extra=extra,
+            output_format=output_format,
+            capture=capture,
+        )
+        if output_format == 'text' and not capture:
+            print(
+                f'{Clr.GRN}Pylint: all {len(filenames)} files are'
+                f' passing.{Clr.RST}',
+                flush=True,
+            )
+        return nc_result if capture else None
+
+    cache = FileCache(cache_path)
 
     # Clear out entries and hashes for files that have changed/etc.
-    cache.update(filenames, get_files_hash([pylintrc]))
+    # Our cache key (schema tag, rc + plugin, linter versions) is folded
+    # into the per-file hash, so changing any of those invalidates every
+    # entry without needing a manual wipe.
+    cache.update(filenames, _pylint_cache_key(pylintrc))
 
     # Do a recursive dependency check and mark all files who are
     # either dirty or have a dependency that is dirty.
@@ -422,23 +689,67 @@ def pylint(projroot: Path, full: bool, fast: bool, extra: bool) -> None:
     # to fix get linted first and we see remaining errors faster.
     dirtyfiles.sort(reverse=True, key=lambda f: os.stat(f).st_mtime)
 
+    result = None
     if dirtyfiles:
+        if output_format == 'text' and not capture:
+            print(
+                f'{Clr.BLU}Pylint checking'
+                f' {len(dirtyfiles)} file(s)...{Clr.RST}',
+                flush=True,
+            )
+        try:
+            result = _run_pylint(
+                projroot,
+                pylintrc,
+                cache,
+                dirtyfiles,
+                filenames,
+                extra,
+                output_format=output_format,
+                capture=capture,
+            )
+        finally:
+            # No matter what happens, we still want to update our
+            # disk cache (since some lints may have passed).
+            cache.write()
+    if output_format == 'text' and not capture:
         print(
-            f'{Clr.BLU}Pylint checking {len(dirtyfiles)} file(s)...{Clr.RST}',
+            f'{Clr.GRN}Pylint: all {len(filenames)} files are'
+            f' passing.{Clr.RST}',
             flush=True,
         )
-        try:
-            _run_pylint(projroot, pylintrc, cache, dirtyfiles, filenames, extra)
-        finally:
-            # No matter what happens, we still want to
-            # update our disk cache (since some lints may have passed).
-            cache.write()
-    print(
-        f'{Clr.GRN}Pylint: all {len(filenames)} files are passing.{Clr.RST}',
-        flush=True,
-    )
 
     cache.write()
+    return result if capture else None
+
+
+def _deps_are_dirty(
+    cacheentry: dict[str, Any],
+    filestates: dict[str, bool],
+    cache: FileCache,
+    fast: bool,
+    recursion: int,
+) -> bool:
+    """Return True if any tracked dep of this entry looks stale."""
+
+    # External deps (modules outside our managed source set): tracked
+    # by resolved path + mtime. Any path that's now missing or has a
+    # different mtime invalidates us.
+    for ext in cacheentry.get('extdeps', []):
+        ext_path, ext_mtime = ext[0], ext[1]
+        try:
+            if os.path.getmtime(ext_path) != ext_mtime:
+                return True
+        except OSError:
+            return True
+
+    # Managed-source deps: recurse to check transitive freshness.
+    for dep in cacheentry.get('deps', []):
+        if not os.path.exists(dep):
+            return True
+        if _dirty_dep_check(dep, filestates, cache, fast, recursion):
+            return True
+    return False
 
 
 def _dirty_dep_check(
@@ -475,28 +786,17 @@ def _dirty_dep_check(
         if 'hash' not in cacheentry:
             dirty = True
         else:
-            # Ok we're clean; now check our dependencies..
-            dirty = False
-
-            # Only increment recursion in fast mode, and
-            # skip dependencies if we're pass the recursion limit.
+            # Only increment recursion in fast mode, and skip
+            # dependencies if we're past the recursion limit.
             recursion2 = recursion
-            if fast:
-                # Our one exception is top level ba which basically aggregates.
-                if not fname.endswith('/babase/__init__.py'):
-                    recursion2 += 1
-            if recursion2 <= 1:
-                deps = cacheentry.get('deps', [])
-                for dep in deps:
-                    # If we have a dep that no longer exists, WE are dirty.
-                    if not os.path.exists(dep):
-                        dirty = True
-                        break
-                    if _dirty_dep_check(
-                        dep, filestates, cache, fast, recursion2
-                    ):
-                        dirty = True
-                        break
+            if fast and not fname.endswith('/babase/__init__.py'):
+                recursion2 += 1
+            if recursion2 > 1:
+                dirty = False
+            else:
+                dirty = _deps_are_dirty(
+                    cacheentry, filestates, cache, fast, recursion2
+                )
 
     # Cache and return our dirty state.
     #
@@ -514,59 +814,132 @@ def _run_pylint(
     dirtyfiles: list[str],
     allfiles: list[str] | None,
     extra: bool,
+    output_format: str = 'text',
+    *,
+    capture: bool = False,
 ) -> dict[str, Any]:
+    """Inner pylint invocation.
+
+    ``output_format`` selects the report format:
+
+    - ``'text'`` (default) — pylint's ``colorized`` text output, with
+      a human-readable status line printed before/after the run.
+      Suitable for terminal/CI consumers.
+    - ``'json'`` — pylint's structured ``json2`` output. Status
+      prints are suppressed (they'd corrupt the JSON stream). The
+      caller parses the JSON for diagnostics and uses the non-zero
+      exit code as a "had errors" signal.
+
+    When ``capture=True``, pylint's stdout (the formatted report —
+    colorized text or json2 JSON depending on ``output_format``) is
+    redirected through ``contextlib.redirect_stdout`` and returned in
+    the result dict as ``'stdout'``. The status-line print
+    (text-mode only) is also suppressed under capture so callers get
+    only pylint's own report. Useful for consumers that consume the
+    report programmatically (workspace-check runner) rather than
+    showing it to the user. Caveat: ``sys.stdout`` redirection is
+    process-global; callers must not run concurrent threads that
+    print to stdout during the captured pylint invocation.
+    """
     # pylint: disable=too-many-positional-arguments
     from pylint import lint
     from efro.terminal import Clr
 
-    # By default we use up to 8 cpus if available. However if they pass
-    # 'extra' we limit to one. This is intended to keep things as
-    # deterministic as possible for things such as CI where speed isn't
-    # as important.
-    cpucount = os.cpu_count()
-    if cpucount is None:
-        cpucount = 1
-    jobcount = 1 if extra else max(cpucount, 8)
+    # ``extra=True`` forces single-process mode for CI determinism;
+    # otherwise see :func:`pylint_job_count` for the parallelism
+    # policy.
+    jobcount = 1 if extra else pylint_job_count()
 
+    pylint_output_format = 'json2' if output_format == 'json' else 'colorized'
     start_time = time.monotonic()
     args = [
         '--rcfile',
         str(pylintrc),
-        '--output-format=colorized',
+        f'--output-format={pylint_output_format}',
         '--jobs',
         str(jobcount),
     ]
 
     args += dirtyfiles
     name = f'{len(dirtyfiles)} file(s)'
-    run = lint.Run(args, exit=False)
+
+    # Pylint's parallel path constructs a ProcessPoolExecutor, which
+    # calls os.sysconf('SC_SEM_NSEMS_MAX') to verify enough POSIX
+    # semaphores are available. Some agent sandboxes deny that syscall;
+    # when that happens, stub the check out so parallel pylint can
+    # proceed. Non-sandboxed runs probe successfully and are untouched.
+    try:
+        os.sysconf('SC_SEM_NSEMS_MAX')
+    except PermissionError:
+        import concurrent.futures.process as _cfp
+
+        # pylint: disable=protected-access
+        _cfp._check_system_limits = lambda: None
+        # pylint: enable=protected-access
+
+    captured_stdout: str | None = None
+    if capture:
+        import io
+        import contextlib
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run = lint.Run(args, exit=False)
+        captured_stdout = buf.getvalue()
+    else:
+        run = lint.Run(args, exit=False)
     if cache is not None:
         assert allfiles is not None
         result = _apply_pylint_run_to_cache(
             projroot, run, dirtyfiles, allfiles, cache
         )
-        if result != 0:
+        if result != 0 and not capture:
+            # Default (in-tree ``make pylint``) consumer raises on
+            # any lint failures so CI/devs see a non-zero exit.
+            # Capture-mode consumers (workspace-check runner, etc.)
+            # parse the JSON themselves and need the result dict
+            # back even when pylint flagged issues — suppress the
+            # raise in that case.
             raise CleanError(f'Pylint failed for {result} file(s).')
 
         # Sanity check: when the linter fails we should always be
-        # failing too. If not, it means we're probably missing something
-        # and incorrectly marking a failed file as clean.
-        if run.linter.msg_status != 0 and result == 0:
+        # failing too. If not, it means we're probably missing
+        # something and incorrectly marking a failed file as clean.
+        if not capture and run.linter.msg_status != 0 and result == 0:
             raise RuntimeError(
                 'Pylint linter returned non-zero result'
                 ' but we did not; this is probably a bug.'
             )
     else:
-        if run.linter.msg_status != 0:
+        # JSON-mode contract: structured output IS the report; the
+        # caller parses it for diagnostics. Suppress the raise so
+        # the JSON stream isn't shadowed by a CleanError traceback.
+        # Capture-mode also implicitly returns the report — same
+        # suppression rationale.
+        if (
+            output_format == 'text'
+            and not capture
+            and run.linter.msg_status != 0
+        ):
             raise CleanError('Pylint failed.')
 
     duration = time.monotonic() - start_time
-    print(
-        f'{Clr.GRN}Pylint passed for {name}'
-        f' in {duration:.1f} seconds.{Clr.RST}'
-    )
-    sys.stdout.flush()
-    return {'f': dirtyfiles, 't': duration}
+    # JSON-mode consumers parse stdout; skip the status print so it
+    # doesn't show up between pylint's JSON output and the caller's
+    # parser. Capture-mode consumers similarly want only pylint's own
+    # report.
+    if output_format == 'text' and not capture:
+        print(
+            f'{Clr.GRN}Pylint passed for {name}'
+            f' in {duration:.1f} seconds.{Clr.RST}'
+        )
+        sys.stdout.flush()
+    return {
+        'f': dirtyfiles,
+        't': duration,
+        'stdout': captured_stdout,
+        'msg_status': run.linter.msg_status,
+    }
 
 
 def _apply_pylint_run_to_cache(
@@ -578,10 +951,9 @@ def _apply_pylint_run_to_cache(
 ) -> int:
     # pylint: disable=too-many-locals
     # pylint: disable=too-many-branches
+    # pylint: disable=unused-argument
 
     from astroid import modutils
-
-    from efrotools.project import getprojectconfig
 
     # First off, build a map of dirtyfiles to module names (and the
     # corresponding reverse map).
@@ -621,135 +993,61 @@ def _apply_pylint_run_to_cache(
     for key, val in run.linter.stats.dependencies.items():
         sval = [_filter_module_name(m) for m in val]
         reversedeps[_filter_module_name(key)] = sval
+
+    # Bucket each (importer -> imported) edge as either a managed-source
+    # dep (importer depends on one of OUR files) or an external dep
+    # (stdlib, site-packages, env-bundled module, etc.). Both buckets
+    # are tracked by the cache; the old "declare external deps in
+    # projectconfig or we raise" gate is gone.
     deps: dict[str, set[str]] = {}
-    untracked_deps = set()
+    extdeps: dict[str, set[str]] = {}
     for mname, mallimportedby in reversedeps.items():
         for mimportedby in mallimportedby:
             if mname in names_to_paths:
                 deps.setdefault(mimportedby, set()).add(mname)
             else:
-                untracked_deps.add(mname)
+                extdeps.setdefault(mimportedby, set()).add(mname)
 
-    ignored_untracked_deps: set[str] = set(
-        getprojectconfig(projroot).get('pylint_ignored_untracked_deps', [])
-    )
+    # Resolve external module names to (path, mtime) once per run.
+    # ``None`` means we couldn't pin it to a file — those go into
+    # extmissing for diagnostics; the cache can't track changes to
+    # things it can't locate.
+    ext_resolved: dict[str, tuple[str, float] | None] = {}
 
-    # Add a few that this package itself triggers.
-    ignored_untracked_deps |= {'pylint.lint', 'astroid.modutils', 'astroid'}
+    def _resolve_ext(modname: str) -> tuple[str, float] | None:
+        if modname in ext_resolved:
+            return ext_resolved[modname]
+        path: str | None
+        try:
+            path = modutils.file_from_modpath(modname.split('.'))
+        except ImportError:
+            path = None
+        result: tuple[str, float] | None
+        if path is not None and os.path.isfile(path):
+            try:
+                result = (path, os.path.getmtime(path))
+            except OSError:
+                result = None
+        else:
+            result = None
+        ext_resolved[modname] = result
+        return result
 
-    # EW; as of Python 3.9, suddenly I'm seeing system modules showing
-    # up here where I wasn't before. I wonder what changed. Anyway,
-    # explicitly suppressing them here but should come up with a more
-    # robust system as I feel this will get annoying fast.
-    ignored_untracked_deps |= {
-        're',
-        'importlib',
-        'os',
-        'xml.dom',
-        'weakref',
-        'random',
-        'collections.abc',
-        'textwrap',
-        'webbrowser',
-        'signal',
-        'pathlib',
-        'zlib',
-        'json',
-        'pydoc',
-        'base64',
-        'functools',
-        'asyncio',
-        'xml',
-        '__future__',
-        'traceback',
-        'typing',
-        'urllib.parse',
-        'ctypes.wintypes',
-        'code',
-        'urllib.error',
-        'threading',
-        'xml.etree.ElementTree',
-        'pickle',
-        'dataclasses',
-        'enum',
-        'py_compile',
-        'urllib.request',
-        'math',
-        'multiprocessing',
-        'socket',
-        'getpass',
-        'hashlib',
-        'ctypes',
-        'inspect',
-        'rlcompleter',
-        'http.client',
-        'readline',
-        'platform',
-        'datetime',
-        'copy',
-        'concurrent.futures',
-        'ast',
-        'subprocess',
-        'numbers',
-        'logging',
-        'xml.dom.minidom',
-        'uuid',
-        'types',
-        'tempfile',
-        'shutil',
-        'shlex',
-        'stat',
-        'wave',
-        'html',
-        'binascii',
-    }
-
-    # Special case:
-    #
-    # Ignore generated dummy-modules (we don't directly check those anymore
-    # so they'll be listed as external).
-    if os.path.exists('build/dummymodules'):
-        assert os.path.isdir('build/dummymodules')
-        for fname in os.listdir('build/dummymodules'):
-            if fname.endswith('.py'):
-                ignored_untracked_deps.add(fname.removesuffix('.py'))
-
-    # Ignore some specific untracked deps; complain about any others.
-    untracked_deps = set(
-        dep
-        for dep in untracked_deps
-        if dep not in ignored_untracked_deps
-        # and not dep.startswith('baplusmeta')
-    )
-    if untracked_deps:
-        raise CleanError(
-            f'Pylint found untracked dependencies: {untracked_deps}.'
-            ' If these are external to your project, add them to'
-            ' "pylint_ignored_untracked_deps" in the project config.'
-        )
-
-    # Finally add the dependency lists to our entries (operate on
-    # everything in the run; it may not be mentioned in deps).
-    no_deps_modules = set()
+    # Finally write the dependency state to each cache entry.
     for fname in dirtyfiles:
         fmod = paths_to_names[fname]
-        if fmod not in deps:
-            # Since this code is a bit flaky, lets always announce when we
-            # come up empty and keep a whitelist of expected values to ignore.
-            no_deps_modules.add(fmod)
-            depsval: list[str] = []
-        else:
-            # Our deps here are module names; store paths.
-            depsval = [names_to_paths[dep] for dep in deps[fmod]]
+        depsval = sorted(names_to_paths[d] for d in deps.get(fmod, set()))
+        extdepsval: list[list[str | float]] = []
+        extmissing: list[str] = []
+        for ext_name in sorted(extdeps.get(fmod, set())):
+            resolved = _resolve_ext(ext_name)
+            if resolved is None:
+                extmissing.append(ext_name)
+            else:
+                extdepsval.append([resolved[0], resolved[1]])
         cache.entries[fname]['deps'] = depsval
-
-    # Let's print a list of modules with no detected deps so we can make
-    # sure this is behaving.
-    if no_deps_modules:
-        if bool(False):
-            print(
-                'NOTE: no dependencies found for:', ', '.join(no_deps_modules)
-            )
+        cache.entries[fname]['extdeps'] = extdepsval
+        cache.entries[fname]['extmissing'] = extmissing
 
     # Ok, now go through all dirtyfiles involved in this run. Mark them
     # as either errored or clean depending on whether there's error info
@@ -815,7 +1113,7 @@ def zmypy(projroot: Path, full: bool) -> None:
     """Type check all of our scripts using mypy."""
     from efro.terminal import Clr
 
-    filenames = get_script_filenames(projroot)
+    filenames = get_script_filenames(projroot, include_generated=True)
     desc = '(full)' if full else '(incremental)'
     print(f'{Clr.BLU}Running Zmypy {desc}...{Clr.RST}', flush=True)
     starttime = time.monotonic()
@@ -830,47 +1128,120 @@ def zmypy(projroot: Path, full: bool) -> None:
 
 
 def mypy_files(
-    projroot: Path, filenames: list[str], full: bool = False, check: bool = True
-) -> None:
-    """Run MyPy on provided filenames."""
+    projroot: Path,
+    filenames: list[str],
+    full: bool = False,
+    check: bool = True,
+    output_format: str = 'text',
+    *,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    cache_dir: Path | str | None = None,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run MyPy on provided filenames.
+
+    ``output_format`` selects the report format:
+
+    - ``'text'`` (default) — mypy's ``--pretty`` colorized text
+      output with no summary line. Suitable for terminal/CI
+      consumers.
+    - ``'json'`` — mypy's structured ``--output=json`` NDJSON
+      output. Each diagnostic carries file/line/column/end_line/
+      end_column/severity/code/message (``--show-error-end`` is
+      added in this mode for editor span highlighting); the caller
+      parses it and uses the non-zero exit code as a "had errors"
+      signal.
+
+    Keyword-only knobs (default to inheriting from this process,
+    which is the in-tree-``make mypy`` use case):
+
+    - ``cwd`` / ``env`` — passed through to :func:`subprocess.run`.
+      Needed by consumers that run mypy against files outside
+      ``projroot`` (e.g. workspace-check runners staging user
+      code into a per-workspace cache dir).
+    - ``cache_dir`` — sets ``--cache-dir``. By default mypy uses
+      ``.mypy_cache`` relative to its cwd; per-consumer cache dirs
+      let one process drive multiple isolated cache lifecycles.
+    - ``capture`` — when true, return a
+      :class:`~subprocess.CompletedProcess` with ``stdout`` and
+      ``stderr`` captured (text mode). When false (default), output
+      goes to the parent process's terminals and ``None`` is returned.
+      JSON-mode consumers typically want ``capture=True``.
+    """
 
     args = [
         sys.executable,
         '-m',
         'mypy',
-        '--pretty',
-        '--no-error-summary',
         '--config-file',
         str(Path(projroot, '.mypy.ini')),
-    ] + filenames
+    ]
+    if cache_dir is not None:
+        args.extend(['--cache-dir', str(cache_dir)])
+    if output_format == 'json':
+        # ``--show-error-end`` adds end-line/end-col span info to
+        # each diagnostic, which editor consumers need to highlight
+        # the full erroring expression. Kept out of text mode to
+        # avoid cluttering human-readable output.
+        args.extend(['--output=json', '--show-error-end'])
+        # JSON-mode contract: the structured output IS the report.
+        # The caller parses it for diagnostics; we don't want a
+        # subprocess.CalledProcessError traceback muddying stderr
+        # when mypy exits non-zero because of errors in the JSON.
+        check = False
+    else:
+        # Default human-readable mode: pretty + no summary line.
+        # ``--no-error-summary`` would corrupt JSON streams, hence
+        # the branch.
+        args.extend(['--pretty', '--no-error-summary'])
+    args += filenames
     if full:
         args.insert(args.index('mypy') + 1, '--no-incremental')
-    subprocess.run(args, check=check)
+    if capture:
+        return subprocess.run(
+            args,
+            check=check,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+    subprocess.run(args, check=check, cwd=cwd, env=env)
+    return None
 
 
-def mypy(projroot: Path, full: bool) -> None:
-    """Type check all of our scripts using mypy."""
+def mypy(projroot: Path, full: bool, output_format: str = 'text') -> None:
+    """Type check all of our scripts using mypy.
+
+    ``output_format='json'`` requests mypy's structured NDJSON
+    output (see :func:`mypy_files`). Human-readable progress prints
+    are suppressed in that mode so the JSON stream isn't corrupted.
+    """
     from efro.terminal import Clr
 
-    filenames = get_script_filenames(projroot)
+    filenames = get_script_filenames(projroot, include_generated=True)
     desc = '(full)' if full else '(incremental)'
-    print(f'{Clr.BLU}Running Mypy {desc}...{Clr.RST}', flush=True)
+    if output_format == 'text':
+        print(f'{Clr.BLU}Running Mypy {desc}...{Clr.RST}', flush=True)
     starttime = time.monotonic()
     try:
-        mypy_files(projroot, filenames, full)
+        mypy_files(projroot, filenames, full, output_format=output_format)
     except Exception as exc:
         raise CleanError('Mypy failed.') from exc
     duration = time.monotonic() - starttime
-    print(
-        f'{Clr.GRN}Mypy passed in {duration:.1f} seconds.{Clr.RST}', flush=True
-    )
+    if output_format == 'text':
+        print(
+            f'{Clr.GRN}Mypy passed in {duration:.1f} seconds.{Clr.RST}',
+            flush=True,
+        )
 
 
 def dmypy(projroot: Path) -> None:
     """Type check all of our scripts using mypy in daemon mode."""
     from efro.terminal import Clr
 
-    filenames = get_script_filenames(projroot)
+    filenames = get_script_filenames(projroot, include_generated=True)
 
     # Special case; explicitly kill the daemon.
     if '-stop' in sys.argv:
@@ -1071,141 +1442,6 @@ def _run_idea_inspections_cached(
         f'{Clr.GRN}{displayname}: all {len(filenames)}'
         f' files are passing.{Clr.RST}',
         flush=True,
-    )
-
-
-def check_pycharm(projroot: Path, full: bool, verbose: bool) -> None:
-    """Run pycharm inspections on all our scripts."""
-
-    # FIXME: Generalize this to work with at least linux, possibly windows.
-    cachepath = Path('.cache/check_pycharm')
-    filenames = get_script_filenames(projroot)
-    pycharmroot = Path('/Applications/PyCharm CE.app')
-    pycharmbin = Path(pycharmroot, 'Contents/MacOS/pycharm')
-    inspect = Path(pycharmroot, 'Contents/bin/inspect.sh')
-
-    # In full mode, clear out pycharm's caches first.
-    # It seems we need to spin up the GUI and give it a bit to
-    # re-cache system python for this to work...
-
-    # UPDATE: This really slows things down, so we now only do it in
-    # very specific cases where time isn't important.
-    # (such as our daily full-test-runs)
-
-    # UPDATE 2: Looks like we might no longer need to do the GUI spin-up bit.
-    # If we can be certain of this, we can go back to simply blowing away
-    # the cache for 'full' mode checks without the env var.
-    if full and os.environ.get('EFROTOOLS_FULL_PYCHARM_RECACHE') == '1':
-        print('Clearing PyCharm caches...', flush=True)
-        subprocess.run(
-            'rm -rf ~/Library/Caches/JetBrains/PyCharmCE*',
-            shell=True,
-            check=True,
-        )
-
-        # Hoping this isn't necessary anymore. Need to rework this if it is,
-        # since it now gets run through ssh and gui stuff doesn't seem to
-        # work that way.
-        if bool(False):
-            print('Launching GUI PyCharm to rebuild caches...', flush=True)
-            with subprocess.Popen(str(pycharmbin)) as process:
-                # Wait a bit and ask it nicely to die.
-                # We need to make sure it has enough time to do its
-                # cache updating thing even if the system is fully under load.
-                time.sleep(5 * 60)
-
-                # Seems killing it via applescript is more likely to leave it
-                # in a working state for offline inspections than TERM signal..
-                subprocess.run(
-                    "osascript -e 'tell application \"PyCharm CE\" to quit'",
-                    shell=True,
-                    check=False,
-                )
-                print('Waiting for GUI PyCharm to quit...', flush=True)
-                process.wait()
-
-    _run_idea_inspections_cached(
-        cachepath=cachepath,
-        filenames=filenames,
-        full=full,
-        projroot=projroot,
-        displayname='PyCharm',
-        inspect=inspect,
-        verbose=verbose,
-    )
-
-
-def check_clioncode(projroot: Path, full: bool, verbose: bool) -> None:
-    """Run clion inspections on all our code."""
-
-    cachepath = Path('.cache/check_clioncode')
-    filenames = get_code_filenames(projroot, include_generated=True)
-    clionroot = Path('/Applications/CLion.app')
-    # clionbin = Path(clionroot, 'Contents/MacOS/clion')
-    inspect = Path(clionroot, 'Contents/bin/inspect.sh')
-
-    # At the moment offline clion inspections seem a bit flaky.
-    # They don't seem to run at all if we haven't opened the project
-    # in the GUI, and it seems recent changes can get ignored for that
-    # reason too.
-    # So for now let's try blowing away caches, launching the gui
-    # temporarily, and then kicking off inspections after that. Sigh.
-    print('Clearing CLion caches...', flush=True)
-    caches_root = os.environ['HOME'] + '/Library/Caches/JetBrains'
-    if not os.path.exists(caches_root):
-        raise RuntimeError(f'CLion caches root not found: {caches_root}')
-    subprocess.run(
-        'rm -rf ~/Library/Caches/JetBrains/CLion*', shell=True, check=True
-    )
-
-    # UPDATE: seems this is unnecessary now; should double check.
-    # Note: I'm assuming this project needs to be open when the GUI
-    # comes up. Currently just have one project so can rely on auto-open
-    # but may need to get fancier later if that changes.
-    if bool(True):
-        print('Launching GUI CLion to rebuild caches...', flush=True)
-        # process = subprocess.Popen(str(clionbin))
-        subprocess.run(
-            ['open', '-a', clionroot, Path(projroot, 'ballisticakit-cmake')],
-            check=True,
-        )
-
-        # Wait a moment and ask it nicely to die.
-        waittime = 60
-        while waittime > 0:
-            print(f'Waiting for {waittime} more seconds.', flush=True)
-            time.sleep(10)
-            waittime -= 10
-
-        # For some reason this is giving a return-code 1 although
-        # it appears to be working.
-        print('Waiting for GUI CLion to quit...', flush=True)
-        subprocess.run(
-            [
-                'osascript',
-                '-e',
-                'tell application "CLion" to quit\n'
-                'repeat until application "CLion" is not running\n'
-                '    delay 1\n'
-                'end repeat',
-            ],
-            check=False,
-        )
-        time.sleep(5)
-
-        # process.terminate()
-        # process.wait(timeout=60)
-
-    print('Launching Offline CLion to run inspections...', flush=True)
-    _run_idea_inspections_cached(
-        cachepath=cachepath,
-        filenames=filenames,
-        full=full,
-        projroot=Path(projroot, 'ballisticakit-cmake'),
-        inspectdir=Path(projroot, 'src/ballistica'),
-        displayname='CLion',
-        inspect=inspect,
-        verbose=verbose,
     )
 
 

@@ -102,6 +102,24 @@ auto ClientInputDeviceDelegate::GetPlayerProfiles() const -> PyObject* {
   return nullptr;
 }
 
+auto ClientInputDeviceDelegate::GetClassicPurchases() const -> PyObject* {
+  if (connection_to_client_.exists()) {
+    return connection_to_client_->GetClassicPurchases();
+  }
+  return nullptr;
+}
+
+auto ClientInputDeviceDelegate::GetCloudCharacters() const -> PyObject* {
+  if (connection_to_client_.exists()) {
+    return connection_to_client_->GetCloudCharacters();
+  }
+  return nullptr;
+}
+
 auto ClientInputDeviceDelegate::IsRemoteClient() const -> bool { return true; }
+
+auto ClientInputDeviceDelegate::IsV2Authed() const -> bool {
+  return connection_to_client_.exists() && connection_to_client_->v2_authed();
+}
 
 }  // namespace ballistica::scene_v1

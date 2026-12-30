@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -20,6 +21,7 @@
 
 #include "ballistica/base/app_adapter/app_adapter.h"
 #include "ballistica/base/assets/assets.h"
+#include "ballistica/base/assets/builtin_strings.h"
 #include "ballistica/base/assets/sound_asset.h"
 #include "ballistica/base/audio/al_sys.h"
 #include "ballistica/base/audio/audio.h"
@@ -31,11 +33,6 @@
 #include "ballistica/core/platform/platform.h"
 #include "ballistica/shared/foundation/event_loop.h"
 #include "ballistica/shared/math/vector3f.h"
-
-// Need to move away from OpenAL on Apple stuff.
-#if __clang__
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
 
 namespace ballistica::base {
 
@@ -98,6 +95,27 @@ const int kAudioProcessIntervalNormal{500 * 1000};
 const int kAudioProcessIntervalFade{50 * 1000};
 const int kAudioProcessIntervalPendingLoad{1 * 1000};
 
+// How long we spend ramping master volume down before suspending the audio
+// device (and back up after unsuspending it). Without this we kill the
+// device with the mixer at full amplitude, which cuts whatever is playing
+// off mid-waveform. On iOS in particular that lands right as the OS is
+// tearing down our audio session, and the result sounds less like a click
+// and more like a moment of corrupted audio.
+const millisecs_t kSuspendFadeMillisecs{120};
+
+// Event-loop activity step for our periodic processing (see Process_()).
+const char* const kProcessStep{"Process_"};
+
+// How many steps we break that ramp into. OpenAL smooths gain changes
+// across each mix period, so this doesn't need to be fine grained.
+const int kSuspendFadeSteps{12};
+
+// How long we let the mixer keep running at zero gain after a suspend
+// fade-out completes, before actually stopping the device. Gives audio
+// already mixed and sitting in the backend's buffers a chance to play out
+// silently. (Same idea as the delay in our shutdown path.)
+const millisecs_t kSuspendDrainMillisecs{60};
+
 #if BA_DEBUG_BUILD || BA_VARIANT_TEST_BUILD
 const bool kShowInUseSounds{};
 #endif
@@ -143,6 +161,9 @@ class AudioServer::ThreadSource_ : public Object {
   void SetLooping(bool loop);
   auto Play(const Object::Ref<SoundAsset>* s) -> uint32_t;
   void Stop();
+  /// Drop whatever we are playing and start over under a play count a
+  /// client has issued (see AudioServer::PushSourceRetargetCall).
+  void Retarget(uint32_t play_count);
   auto play_count() -> uint32_t { return play_count_; }
   auto is_streamed() const -> bool { return is_streamed_; }
   auto current_is_music() const -> bool { return current_is_music_; }
@@ -157,6 +178,13 @@ class AudioServer::ThreadSource_ : public Object {
   auto source_sound() const -> SoundAsset* {
     return source_sound_ ? source_sound_->get() : nullptr;
   }
+  /// When our current sound was asked to play.
+  auto play_start_time() const -> millisecs_t { return play_start_time_; }
+  /// Whether we are holding a looping play (which keeps us busy until
+  /// someone stops it, however long that takes).
+  auto HoldingLoop() const -> bool;
+  /// Whether the audio library says we are making sound right now.
+  auto DevicePlaying() const -> bool;
 
   void UpdatePitch();
   void UpdateVolume();
@@ -175,11 +203,16 @@ class AudioServer::ThreadSource_ : public Object {
   bool is_actually_playing_{};
   bool want_to_play_{};
   bool is_streamed_{};
+  /// Most recently requested positional state (as opposed to whatever
+  /// we've actually applied to the AL source; we override requests in
+  /// some cases such as pre-mixed or stereo sounds).
+  bool positional_{true};
   /// Whether we should be designated as "music" next time we play.
   bool is_music_{};
   /// Whether currently playing as music.
   bool current_is_music_{};
   uint32_t play_count_{};
+  millisecs_t play_start_time_{};
   float fade_{1.0f};
   float gain_{1.0f};
   std::unique_ptr<AudioSource> client_source_;
@@ -219,6 +252,29 @@ static void ALEventCallback_(ALenum eventType, ALuint object, ALuint param,
                              + std::to_string(static_cast<int>(eventType)));
   }
 }
+
+#if BA_PLATFORM_ANDROID
+// Output on OpenSL ES can't be tagged as game audio, so the "is another
+// app playing music" signal would take our own sound for another app's
+// music and we'd mute ours for good. Oboe lands on OpenSL whenever we ask
+// it to (see BA_OBOE_USE_OPENSLES above) but also on its own when AAudio
+// is missing or fails to open, so we ask what each opened stream actually
+// got rather than guessing. Ignoring lasts for the rest of the run.
+static void CheckAndroidOutputAudioApi_() {
+  // Values are oboe::AudioApi.
+  int api = alcGetCustomAndroidOboeAudioApi();
+  if (api == 1) {
+    g_core->platform->IgnoreOSMusicPlaying(
+        "audio output is using OpenSL, which can't be told apart from "
+        "another app's music");
+  } else if (api != 2) {
+    g_core->logging->Log(
+        LogName::kBaAudio, LogLevel::kWarning,
+        "Unexpected Oboe audio api " + std::to_string(api)
+            + " after opening audio output; expected AAudio or OpenSL.");
+  }
+}
+#endif  // BA_PLATFORM_ANDROID
 static void ALCEventCallback_(ALCenum eventType, ALCenum deviceType,
                               ALCdevice* eventDevice, ALCsizei msgLen,
                               const ALCchar* msg, void* user) noexcept {
@@ -269,6 +325,31 @@ void AudioServer::StartSync_() {
       NewLambdaRunnableUnmanaged([this] { OnThreadUnsuspend_(); }));
 }
 
+#if BA_ENABLE_AUDIO
+// Tell the user they'll have no sound. Audio init can fail before there is
+// a screen to show anything on, so wait until native bootstrapping is done
+// and give the screen a couple seconds to settle before showing it.
+static void ShowNoAudioScreenMessage_() {
+  g_base->logic->event_loop()->PushCall([] {
+    static int timer_id{};
+    static int ticks_since_bootstrap{};
+    timer_id = g_base->logic->NewAppTimer(
+        1000000, true, NewLambdaRunnable([] {
+                         if (!g_base->logic->app_bootstrapping_complete()) {
+                           return;
+                         }
+                         if (++ticks_since_bootstrap < 2) {
+                           return;
+                         }
+                         g_base->logic->DeleteAppTimer(timer_id);
+                         g_base->ScreenMessage(
+                             BuiltinStrings::Audio::Unavailable()->Evaluate(),
+                             {1.0f, 0.0f, 0.0f}, true);
+                       }).get());
+  });
+}
+#endif  // BA_ENABLE_AUDIO
+
 void AudioServer::Start_() {
   assert(g_base->InAudioThread());
 
@@ -276,6 +357,13 @@ void AudioServer::Start_() {
   process_timer_ =
       event_loop()->NewTimer(kAudioProcessIntervalNormal, true,
                              NewLambdaRunnable([this] { Process_(); }).get());
+
+  // Everything below runs asynchronously to the logic thread, which can be
+  // well into its main menu by the time we finish. Sound requests made
+  // before we flip Audio::server_ready() find no sources and get dropped,
+  // so we time the device bring-up and shout if it was slow (Bluetooth
+  // routes on iOS can take seconds to activate).
+  millisecs_t start_time = g_core->AppTimeMillisecs();
 
 #if BA_ENABLE_AUDIO
 
@@ -344,8 +432,13 @@ void AudioServer::Start_() {
     alcSetCustomAndroidLogger(ALCustomAndroidLogCallback_);
 #endif
 
-    auto* device = alcOpenDevice(al_device_name);
-    if (!device) {
+    // Steps here are where field reports show the audio thread wedging
+    // (sometimes for minutes), so name each potentially-blocking call for
+    // the stuck-thread diagnostics (see EventLoop::DescribeActivity).
+    auto* loop = event_loop();
+
+    // If everything below fails, run with no sound rather than dying.
+    auto fall_back_to_null_device = [this](ALCdevice* device) {
       if (g_buildconfig.platform_android()) {
         std::scoped_lock lock(openalsoft_android_log_mutex_);
         g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
@@ -356,16 +449,59 @@ void AudioServer::Start_() {
               " OPENALSOFT-FATAL-ERROR-LOG-END -----------------------");
         openalsoft_android_log_.clear();
       }
+      if (device) {
+        alcCloseDevice(device);
+      }
       g_core->logging->Log(
-          LogName::kBaAudio, LogLevel::kWarning,
-          "No audio devices found. Falling back to null audio device.");
+          LogName::kBaAudio, LogLevel::kError,
+          "Unable to init audio; falling back to null audio device (no "
+          "sound).");
       using_null_device_ = true;
-      if (!g_buildconfig.platform_android()) {
+      // No sources will ever exist; mark us ready so callers don't keep
+      // waiting on a bring-up that is never coming.
+      g_base->audio->set_server_ready();
+      ShowNoAudioScreenMessage_();
+    };
+
+    // Debug: BA_DEBUG_AUDIO_INIT_FAIL (test_game_run
+    // --debug-audio-init-fail) acts as if every open attempt failed.
+    if (getenv("BA_DEBUG_AUDIO_INIT_FAIL") != nullptr) {
+      g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
+                           "BA_DEBUG_AUDIO_INIT_FAIL set; failing audio init.");
+      fall_back_to_null_device(nullptr);
+      loop->SetActivityStep(nullptr);
+      return;
+    }
+
+    loop->SetActivityStep("alcOpenDevice");
+    auto* device = alcOpenDevice(al_device_name);
+    if (!device) {
+      if (g_buildconfig.platform_android()) {
+        // Android has a single system device, so this is a failure, not a
+        // machine without speakers; the retries below may still get it.
+        std::scoped_lock lock(openalsoft_android_log_mutex_);
+        g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
+            "------------------------"
+            " OPENALSOFT-ERROR-LOG-BEGIN ----------------------\n"
+                + openalsoft_android_log_
+            + "\n-------------------------"
+              " OPENALSOFT-ERROR-LOG-END -----------------------");
+        openalsoft_android_log_.clear();
+      } else {
+        g_core->logging->Log(
+            LogName::kBaAudio, LogLevel::kWarning,
+            "No audio devices found. Falling back to null audio device.");
+        using_null_device_ = true;
+        // No sources will ever exist; mark us ready so callers don't keep
+        // waiting on a bring-up that is never coming.
+        g_base->audio->set_server_ready();
+        loop->SetActivityStep(nullptr);
         return;
       }
     }
 
-    impl_->alc_context = alcCreateContext(device, nullptr);
+    loop->SetActivityStep("alcCreateContext");
+    impl_->alc_context = device ? alcCreateContext(device, nullptr) : nullptr;
 
     // Android special case: if we fail, try again after a few seconds.
     if (!impl_->alc_context && g_buildconfig.platform_android()) {
@@ -382,27 +518,26 @@ void AudioServer::Start_() {
               " OPENALSOFT-ERROR-LOG-END -----------------------");
         openalsoft_android_log_.clear();
       }
-      alcCloseDevice(device);
+      if (device) {
+        alcCloseDevice(device);
+      }
+      loop->SetActivityStep("audio init retry delay");
       g_core->platform->SleepSeconds(2.0);
+      loop->SetActivityStep("alcOpenDevice (retry)");
       device = alcOpenDevice(al_device_name);
       alGetError();  // Clear any errors.
 
       if (!device) {
-        std::scoped_lock lock(openalsoft_android_log_mutex_);
         g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
-            "------------------------"
-            " OPENALSOFT-FATAL-ERROR-LOG-BEGIN ----------------------\n"
-                + openalsoft_android_log_
-            + "\n-------------------------"
-              " OPENALSOFT-FATAL-ERROR-LOG-END -----------------------");
-        openalsoft_android_log_.clear();
-        FatalError("Fallback attempt device create failed.");
-      }
-      impl_->alc_context = alcCreateContext(device, nullptr);
-      if (impl_->alc_context) {
-        // For now want to explicitly know if this works.
-        g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
-                             "Backup AL context creation successful!");
+                             "Fallback attempt device create failed.");
+      } else {
+        loop->SetActivityStep("alcCreateContext (retry)");
+        impl_->alc_context = alcCreateContext(device, nullptr);
+        if (impl_->alc_context) {
+          // For now want to explicitly know if this works.
+          g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
+                               "Backup AL context creation successful!");
+        }
       }
     }
 
@@ -421,48 +556,49 @@ void AudioServer::Start_() {
               " OPENALSOFT-ERROR-LOG-END -----------------------");
         openalsoft_android_log_.clear();
       }
-      alcCloseDevice(device);
+      if (device) {
+        alcCloseDevice(device);
+      }
       g_core->platform->SetEnv("BA_OBOE_USE_OPENSLES", "1");
+      loop->SetActivityStep("alcOpenDevice (OpenSL retry)");
       device = alcOpenDevice(al_device_name);
       alGetError();  // Clear any errors.
       if (!device) {
-        std::scoped_lock lock(openalsoft_android_log_mutex_);
         g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
-            "------------------------"
-            " OPENALSOFT-FATAL-ERROR-LOG-BEGIN ----------------------\n"
-                + openalsoft_android_log_
-            + "\n-------------------------"
-              " OPENALSOFT-FATAL-ERROR-LOG-END -----------------------");
-        openalsoft_android_log_.clear();
-        FatalError("Fallback attempt 2 device create failed.");
-      }
-      impl_->alc_context = alcCreateContext(device, nullptr);
-      if (impl_->alc_context) {
-        // For now want to explicitly know if this works.
-        g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
-                             "Backup AL context creation 2 successful!");
+                             "Fallback attempt 2 device create failed.");
+      } else {
+        loop->SetActivityStep("alcCreateContext (OpenSL retry)");
+        impl_->alc_context = alcCreateContext(device, nullptr);
+        if (impl_->alc_context) {
+          // For now want to explicitly know if this works.
+          g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
+                               "Backup AL context creation 2 successful!");
+        }
       }
     }
 
-    // Fail at this point if we've got nothing.
+    // Give up on real audio at this point if we've got nothing.
     if (!impl_->alc_context) {
-      if (g_buildconfig.platform_android()) {
-        std::scoped_lock lock(openalsoft_android_log_mutex_);
-        g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
-            "------------------------"
-            " OPENALSOFT-FATAL-ERROR-LOG-BEGIN ----------------------\n"
-                + openalsoft_android_log_
-            + "\n-------------------------"
-              " OPENALSOFT-FATAL-ERROR-LOG-END -----------------------");
-        openalsoft_android_log_.clear();
-      }
-      FatalError(
-          "Unable to init audio. Do you have speakers/headphones/etc. "
-          "connected?");
+      fall_back_to_null_device(device);
+      loop->SetActivityStep(nullptr);
+      return;
     }
-    BA_PRECONDITION_FATAL(impl_->alc_context);
-    BA_PRECONDITION_FATAL(alcMakeContextCurrent(impl_->alc_context));
+    loop->SetActivityStep("alcMakeContextCurrent");
+    if (!alcMakeContextCurrent(impl_->alc_context)) {
+      g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
+                           "alcMakeContextCurrent failed.");
+      alcDestroyContext(impl_->alc_context);
+      impl_->alc_context = nullptr;
+      fall_back_to_null_device(device);
+      loop->SetActivityStep(nullptr);
+      return;
+    }
+    loop->SetActivityStep(nullptr);
     CHECK_AL_ERROR;
+
+#if BA_PLATFORM_ANDROID
+    CheckAndroidOutputAudioApi_();
+#endif
 
     // Log some general OpenAL info if desired:
     g_core->logging->Log(LogName::kBaAudio, LogLevel::kInfo, [device] {
@@ -484,6 +620,23 @@ void AudioServer::Start_() {
              + "\n  Vendor: " + vendor + "\n  Version: " + version
              + "\n  Device: " + device_name + env_note;
     });
+
+    // Device open + context creation is the part that can stall (this is
+    // where iOS activates its audio session and negotiates the output
+    // route). Anything over a second means the logic thread has likely
+    // already tried to play sounds and had them dropped.
+    millisecs_t device_open_millisecs = g_core->AppTimeMillisecs() - start_time;
+    if (device_open_millisecs > 1000) {
+      g_core->logging->Log(
+          LogName::kBaAudio, LogLevel::kWarning,
+          "Audio device open took " + std::to_string(device_open_millisecs)
+              + "ms; sound requests made before now were dropped (internal"
+                " music retries; see ClassicAppMode::SetInternalMusic).");
+    } else {
+      g_core->logging->Log(LogName::kBaAudio, LogLevel::kInfo,
+                           "Audio device open took "
+                               + std::to_string(device_open_millisecs) + "ms.");
+    }
 
     alcDevicePauseSOFT = reinterpret_cast<LPALCDEVICEPAUSESOFT_>(
         alcGetProcAddress(device, "alcDevicePauseSOFT"));
@@ -577,8 +730,22 @@ void AudioServer::Start_() {
   alListenerfv(AL_ORIENTATION, listener_ori);
   CHECK_AL_ERROR;
 
-  // Create our sources.
-  int target_source_count = 30;
+  // Create our sources. Kept small on purpose: a pool this size keeps
+  // the soundscape readable, with what plays when it is full being a
+  // matter of priorities rather than of more sources.
+  int target_source_count = 32;
+  // Debug: BA_AUDIO_SOURCE_COUNT (test_game_run --audio-sources) sets
+  // the pool size, for seeing how play group caps and priorities hold
+  // up in a much smaller one.
+  if (const char* count_str = getenv("BA_AUDIO_SOURCE_COUNT")) {
+    int count = atoi(count_str);
+    if (count >= 1 && count <= 256) {
+      target_source_count = count;
+      g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
+                           "BA_AUDIO_SOURCE_COUNT set; using "
+                               + std::to_string(count) + " audio sources.");
+    }
+  }
   for (int i = 0; i < target_source_count; i++) {
     bool valid = false;
     auto s(Object::New<AudioServer::ThreadSource_>(this, i, &valid));
@@ -601,6 +768,15 @@ void AudioServer::Start_() {
 
   last_started_playing_time_ = g_core->AppTimeSeconds();
 #endif  // BA_ENABLE_AUDIO
+
+  // Sources are claimable from here on.
+  g_base->audio->set_server_ready();
+  g_core->logging->Log(LogName::kBaAudio, LogLevel::kInfo, [this, start_time] {
+    return "Audio server ready with " + std::to_string(sources_.size())
+           + " sources ("
+           + std::to_string(g_core->AppTimeMillisecs() - start_time)
+           + "ms after audio thread start).";
+  });
 }
 
 void AudioServer::Shutdown() {
@@ -626,6 +802,11 @@ void AudioServer::CompleteShutdown_() {
   assert(!shutdown_completed_);
 
 #if BA_ENABLE_AUDIO
+  // Nothing was ever opened in null-device mode.
+  if (using_null_device_) {
+    shutdown_completed_ = true;
+    return;
+  }
   ALCboolean check = alcMakeContextCurrent(nullptr);
   if (!check) {
     g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning,
@@ -672,12 +853,12 @@ void AudioServer::SetSuspended_(bool suspend) {
           LogName::kBaAudio, LogLevel::kError,
           "Got audio unsuspend request when already unsuspended.");
     } else {
-#if BA_PLATFORM_IOS_TVOS
-      // apple recommends this during audio-interruptions..
-      // http://developer.apple.com/library/ios/#documentation/Audio/Conceptual/AudioSessionProgrammingGuide/Cookbook/
-      // Cookbook.html#//apple_ref/doc/uid/TP40007875-CH6-SW38
-      alcMakeContextCurrent(nullptr);
-#endif
+      // Ramp ourself down to silence before killing the device so we don't
+      // cut whatever is playing off mid-waveform. Note that this blocks
+      // this thread for a fraction of a second; the main thread is spinning
+      // waiting for us in SuspendApp() but has seconds of budget to play
+      // with, so this is a fine place to spend a bit of it.
+      FadeMasterGainForSuspend_(true);
 
       // Pause OpenAL (when supported).
 #if BA_ENABLE_AUDIO
@@ -691,7 +872,9 @@ void AudioServer::SetSuspended_(bool suspend) {
           g_core->platform->LowLevelDebugLog(
               "Calling alcDevicePauseSOFT at "
               + std::to_string(g_core->AppTimeSeconds()));
+          event_loop()->SetActivityStep("alcDevicePauseSOFT");
           alcDevicePauseSOFT(device);
+          event_loop()->SetActivityStep(nullptr);
         } catch (const std::exception& e) {
           g_core->logging->Log(
               LogName::kBaAudio, LogLevel::kError,
@@ -716,16 +899,6 @@ void AudioServer::SetSuspended_(bool suspend) {
       g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
                            "Got audio suspend request when already suspended.");
     } else {
-#if BA_PLATFORM_IOS_TVOS
-      // Apple recommends this during audio-interruptions.
-      // http://developer.apple.com/library/ios/#documentation/Audio/
-      // Conceptual/AudioSessionProgrammingGuide/Cookbook/
-      // Cookbook.html#//apple_ref/doc/uid/TP40007875-CH6-SW38
-#if BA_ENABLE_AUDIO
-      alcMakeContextCurrent(impl_->alc_context);  // hmm is this necessary?..
-#endif
-#endif
-
       // Resume OpenAL (when supported).
 #if BA_ENABLE_AUDIO
       if (alcDeviceResumeSOFT != nullptr) {
@@ -737,7 +910,9 @@ void AudioServer::SetSuspended_(bool suspend) {
           g_core->platform->LowLevelDebugLog(
               "Calling alcDeviceResumeSOFT at "
               + std::to_string(g_core->AppTimeSeconds()));
+          event_loop()->SetActivityStep("alcDeviceResumeSOFT");
           alcDeviceResumeSOFT(device);
+          event_loop()->SetActivityStep(nullptr);
         } catch (const std::exception& e) {
           g_core->logging->Log(
               LogName::kBaAudio, LogLevel::kError,
@@ -752,9 +927,13 @@ void AudioServer::SetSuspended_(bool suspend) {
       }
 #endif  // BA_ENABLE_AUDIO
       last_started_playing_time_ = g_core->AppTimeSeconds();
+      last_unsuspend_time_ = last_started_playing_time_;
+      unsuspend_count_++;
       suspended_ = false;
 #if BA_ENABLE_AUDIO
-      CHECK_AL_ERROR;
+      if (!using_null_device_) {
+        CHECK_AL_ERROR;
+      }
 #endif
 
       // Go through all of our sources and stop any we've wanted to stop
@@ -764,8 +943,65 @@ void AudioServer::SetSuspended_(bool suspend) {
           i->ExecStop();
         }
       }
+
+      // Lastly, ramp back up out of the silence we faded down to when we
+      // suspended. Note this happens after the stops above so anything we
+      // killed while suspended stays silent instead of blipping.
+      FadeMasterGainForSuspend_(false);
     }
   }
+}
+
+void AudioServer::FadeMasterGainForSuspend_(bool out) {
+#if BA_ENABLE_AUDIO
+  assert(g_base->InAudioThread());
+
+  // Nothing to fade if we've got no actual device.
+  if (using_null_device_ || impl_ == nullptr || impl_->alc_context == nullptr) {
+    return;
+  }
+
+  if (out) {
+    // Skip the whole thing (and the time it costs) if nothing audible is
+    // happening; a hard cut is only ugly if there's something to cut. Note
+    // that app_active_volume_ is already zero on platforms that silence
+    // audio when going inactive, which is the common case there.
+    if (app_active_volume_ <= 0.0f) {
+      return;
+    }
+    bool playing{};
+    for (auto&& i : sources_) {
+      if (i->is_actually_playing()) {
+        playing = true;
+        break;
+      }
+    }
+    if (!playing) {
+      return;
+    }
+  } else {
+    // Only ramp back up if we actually ramped down.
+    if (!master_gain_faded_) {
+      return;
+    }
+  }
+
+  auto from = out ? 1.0f : 0.0f;
+  auto to = out ? 0.0f : 1.0f;
+  for (int i = 1; i <= kSuspendFadeSteps; ++i) {
+    auto amt = static_cast<float>(i) / static_cast<float>(kSuspendFadeSteps);
+    alListenerf(AL_GAIN, from + (to - from) * amt);
+    CHECK_AL_ERROR;
+    core::Platform::SleepMillisecs(kSuspendFadeMillisecs / kSuspendFadeSteps);
+  }
+  master_gain_faded_ = out;
+
+  // Let the mixer chew on our silence for a moment before the device gets
+  // stopped out from under it.
+  if (out) {
+    core::Platform::SleepMillisecs(kSuspendDrainMillisecs);
+  }
+#endif  // BA_ENABLE_AUDIO
 }
 
 void AudioServer::PushSourceSetIsMusicCall(uint32_t play_id, bool val) {
@@ -786,12 +1022,42 @@ void AudioServer::PushSourceSetPositionalCall(uint32_t play_id, bool val) {
   });
 }
 
-void AudioServer::PushSourceSetPositionCall(uint32_t play_id,
+void AudioServer::PushSourceSetPositionCall(int source_id, uint32_t play_id,
                                             const Vector3f& p) {
-  event_loop()->PushCall([this, play_id, p] {
+  assert(source_id >= 0);
+  {
+    std::scoped_lock lock(pending_positions_mutex_);
+    auto index = static_cast<size_t>(source_id);
+    if (index >= pending_source_positions_.size()) {
+      pending_source_positions_.resize(index + 1);
+    }
+    auto& slot = pending_source_positions_[index];
+    // An update for this same play is still queued; just freshen it.
+    // (A new play on the source always gets its own message so it stays
+    // ordered after the source's retarget.)
+    if (slot.pending && slot.play_id == play_id) {
+      slot.position = p;
+      return;
+    }
+    slot.play_id = play_id;
+    slot.position = p;
+    slot.pending = true;
+  }
+  event_loop()->PushCall([this, source_id, play_id] {
+    Vector3f pos;
+    {
+      std::scoped_lock lock(pending_positions_mutex_);
+      auto& slot = pending_source_positions_[static_cast<size_t>(source_id)];
+      // A newer play took the slot over; its own message handles it.
+      if (!slot.pending || slot.play_id != play_id) {
+        return;
+      }
+      pos = slot.position;
+      slot.pending = false;
+    }
     ThreadSource_* s = GetPlayingSound_(play_id);
     if (s) {
-      s->SetPosition(p.x, p.y, p.z);
+      s->SetPosition(pos.x, pos.y, pos.z);
     }
   });
 }
@@ -865,12 +1131,57 @@ void AudioServer::PushSourceEndCall(uint32_t play_id) {
   });
 }
 
+void AudioServer::PushSourceRetargetCall(uint32_t old_play_id,
+                                         uint32_t new_play_id) {
+  event_loop()->PushCall([this, old_play_id, new_play_id] {
+    uint32_t source = SourceIdFromPlayId(new_play_id);
+    assert(source == SourceIdFromPlayId(old_play_id));
+    assert(source < sources_.size());
+    if (source >= sources_.size()) {
+      return;
+    }
+    // Whoever took the source has a client command pending on it, which
+    // is what has kept us from handing it back (and issuing a play id of
+    // our own) in the meantime.
+    assert(sources_[source]->client_source()->client_queue_size() > 0);
+    assert(sources_[source]->play_count() == PlayCountFromPlayId(old_play_id));
+    sources_[source]->Retarget(PlayCountFromPlayId(new_play_id));
+  });
+}
+
 void AudioServer::PushResetCall() {
   event_loop()->PushCall([this] { Reset_(); });
 }
 
+void AudioServer::PushStopMusicCall() {
+  event_loop()->PushCall([this] {
+    for (auto&& i : sources_) {
+      if (i->current_is_music()) {
+        i->Stop();
+      }
+    }
+  });
+}
+
 void AudioServer::PushSetListenerPositionCall(const Vector3f& p) {
-  event_loop()->PushCall([this, p] {
+  // Only the newest listener position matters, so while one update is
+  // still queued just replace its value (these come in every 100ms, and
+  // were most of a stuck audio thread's message backlog).
+  {
+    std::scoped_lock lock(pending_positions_mutex_);
+    pending_listener_position_ = p;
+    if (listener_position_pending_) {
+      return;
+    }
+    listener_position_pending_ = true;
+  }
+  event_loop()->PushCall([this] {
+    Vector3f p;
+    {
+      std::scoped_lock lock(pending_positions_mutex_);
+      p = pending_listener_position_;
+      listener_position_pending_ = false;
+    }
 #if BA_ENABLE_AUDIO
     if (!using_null_device_ && !suspended_ && !shutting_down_) {
       ALfloat lpos[3] = {p.x, p.y, p.z};
@@ -950,6 +1261,116 @@ void AudioServer::UpdateAvailableSources_() {
     }
   }
 #endif
+}
+
+void AudioServer::PushSourceCensusCall() {
+  event_loop()->PushCall([this] { LogSourceCensus_(); });
+}
+
+void AudioServer::LogSourceCensus_() {
+  assert(g_base->InAudioThread());
+
+  // Deliberately no availability update first: sources that have finished
+  // but not been handed back yet are one of the things we are counting.
+  millisecs_t now = g_core->AppTimeMillisecs();
+  int free_count{};
+  int looping_count{};
+  int playing_count{};
+  int finished_count{};
+  int queued_count{};
+  int held_count{};
+  millisecs_t held_oldest{};
+  int held_oldest_id{};
+  millisecs_t oneshot_oldest{-1};
+  std::string oneshot_oldest_name;
+  std::map<std::string, int> looping_names;
+  std::map<std::string, int> playing_names;
+
+  for (auto&& i : sources_) {
+    AudioSource* client = i->client_source();
+
+    // Can't lock it: some client call is holding it right now. That is
+    // normally over in microseconds, so an old one is a leak.
+    if (!client->TryLock(7)) {
+      held_count++;
+      millisecs_t age = now - client->last_lock_time();
+      if (age >= held_oldest) {
+        held_oldest = age;
+        held_oldest_id = client->lock_debug_id();
+      }
+      continue;
+    }
+    std::string name =
+        i->source_sound() ? i->source_sound()->file_name() : "(none)";
+    if (client->available()) {
+      free_count++;
+    } else if (client->client_queue_size() > 0) {
+      queued_count++;
+    } else if (i->HoldingLoop() && i->want_to_play()) {
+      looping_count++;
+      looping_names[name]++;
+    } else if (i->DevicePlaying()) {
+      playing_count++;
+      playing_names[name]++;
+      millisecs_t age = now - i->play_start_time();
+      if (age > oneshot_oldest) {
+        oneshot_oldest = age;
+        oneshot_oldest_name = name;
+      }
+    } else {
+      finished_count++;
+    }
+    client->Unlock();
+  }
+
+  // Most-used names first, capped so a full pool of distinct sounds
+  // stays one readable line.
+  auto describe = [](const std::map<std::string, int>& names) {
+    std::vector<std::pair<std::string, int>> sorted(names.begin(), names.end());
+    std::stable_sort(
+        sorted.begin(), sorted.end(),
+        [](const auto& a, const auto& b) { return a.second > b.second; });
+    const size_t kMaxNames{8};
+    std::string out;
+    for (size_t j = 0; j < sorted.size() && j < kMaxNames; j++) {
+      if (!out.empty()) {
+        out += ", ";
+      }
+      out += sorted[j].first;
+      if (sorted[j].second > 1) {
+        out += " x" + std::to_string(sorted[j].second);
+      }
+    }
+    if (sorted.size() > kMaxNames) {
+      out += ", +" + std::to_string(sorted.size() - kMaxNames) + " more";
+    }
+    return out;
+  };
+  auto secs = [](millisecs_t ms) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%.1fs", static_cast<double>(ms) / 1000.0);
+    return std::string(buffer);
+  };
+
+  std::string msg =
+      "Audio source census: " + std::to_string(sources_.size()) + " total, "
+      + std::to_string(free_count) + " free, " + std::to_string(looping_count)
+      + " looping, " + std::to_string(playing_count) + " playing, "
+      + std::to_string(finished_count) + " finished-not-reclaimed, "
+      + std::to_string(queued_count) + " awaiting-commands, "
+      + std::to_string(held_count) + " client-held";
+  if (held_count > 0) {
+    msg += " (oldest " + secs(held_oldest) + ", debug id "
+           + std::to_string(held_oldest_id) + ")";
+  }
+  if (!looping_names.empty()) {
+    msg += "; looping: " + describe(looping_names);
+  }
+  if (!playing_names.empty()) {
+    msg += "; playing: " + describe(playing_names) + "; oldest playing: "
+           + oneshot_oldest_name + " " + secs(oneshot_oldest);
+  }
+  g_core->logging->Log(LogName::kBaAudio, LogLevel::kWarning, msg);
 }
 
 void AudioServer::StopSound(uint32_t play_id) {
@@ -1068,9 +1489,15 @@ void AudioServer::ProcessDefaultDeviceChange_() {
     should_reopen_ = false;
     auto* device = alcGetContextsDevice(impl_->alc_context);
     assert(device);
-    if (alcReopenDeviceSOFT(device, nullptr, nullptr)) {
+    event_loop()->SetActivityStep("Process_: alcReopenDeviceSOFT");
+    auto reopened = alcReopenDeviceSOFT(device, nullptr, nullptr);
+    event_loop()->SetActivityStep(kProcessStep);
+    if (reopened) {
       g_core->logging->Log(LogName::kBaAudio, LogLevel::kInfo,
                            "Device re-opened for default-device-change.");
+#if BA_PLATFORM_ANDROID
+      CheckAndroidOutputAudioApi_();
+#endif
     } else {
       g_core->logging->Log(LogName::kBaAudio, LogLevel::kError,
                            "Device re-open for default-device-change failed.");
@@ -1096,7 +1523,9 @@ void AudioServer::ProcessDeviceDisconnects_(seconds_t real_time_seconds) {
   auto* device = alcGetContextsDevice(impl_->alc_context);
   BA_PRECONDITION_FATAL(device != nullptr);
   ALCint connected{-1};
+  event_loop()->SetActivityStep("Process_: alcGetIntegerv(ALC_CONNECTED)");
   alcGetIntegerv(device, ALC_CONNECTED_, sizeof(connected), &connected);
+  event_loop()->SetActivityStep(kProcessStep);
   CHECK_AL_ERROR;
   if (connected != 0) {
     last_connected_time_ = real_time_seconds;
@@ -1117,7 +1546,9 @@ void AudioServer::ProcessDeviceDisconnects_(seconds_t real_time_seconds) {
     }
     last_reset_attempt_time_ = real_time_seconds;
     BA_PRECONDITION_FATAL(alcResetDeviceSOFT != nullptr);
+    event_loop()->SetActivityStep("Process_: alcResetDeviceSOFT");
     auto result = alcResetDeviceSOFT(device, nullptr);
+    event_loop()->SetActivityStep(kProcessStep);
     CHECK_AL_ERROR;
 
     // If we were successful, clear out the wait for the next reset.
@@ -1129,6 +1560,9 @@ void AudioServer::ProcessDeviceDisconnects_(seconds_t real_time_seconds) {
         std::scoped_lock lock(openalsoft_android_log_mutex_);
         openalsoft_android_log_ += "DEVICE RESET CALL SUCCESSFUL\n";
       }
+#if BA_PLATFORM_ANDROID
+      CheckAndroidOutputAudioApi_();
+#endif
     } else {
       if (g_buildconfig.platform_android()) {
         std::scoped_lock lock(openalsoft_android_log_mutex_);
@@ -1176,6 +1610,35 @@ void AudioServer::Process_() {
   seconds_t real_time_seconds = g_core->AppTimeSeconds();
   millisecs_t real_time_millisecs = real_time_seconds * 1000;
 
+  // Our timer's runnable is a lambda defined in Start_(), which reads as
+  // startup in stuck-thread reports; say plainly that we're processing.
+  // (Steps below and in the calls we make restore this when done.)
+  event_loop()->SetActivityStep(kProcessStep);
+
+  // Debug: BA_DEBUG_AUDIO_STALL=SECONDS (test_game_run --debug-audio-stall)
+  // blocks this thread once, ~5s in, the way field audio threads get stuck
+  // in an OS audio call.
+  {
+    static const double stall_seconds = [] {
+      const char* val = getenv("BA_DEBUG_AUDIO_STALL");
+      return val ? atof(val) : 0.0;
+    }();
+    static const seconds_t first_process_time = real_time_seconds;
+    static bool stalled{};
+    if (stall_seconds > 0.0 && !stalled
+        && real_time_seconds - first_process_time > 5.0) {
+      stalled = true;
+      g_core->logging->Log(
+          LogName::kBaAudio, LogLevel::kWarning,
+          "BA_DEBUG_AUDIO_STALL set; stalling audio thread for "
+              + std::to_string(stall_seconds) + "s.");
+      event_loop()->SetActivityStep("Process_: debug stall");
+      core::Platform::SleepMillisecs(
+          static_cast<millisecs_t>(stall_seconds * 1000.0));
+      event_loop()->SetActivityStep(kProcessStep);
+    }
+  }
+
   // Only do real work if we're in normal running mode.
   if (!suspended_ && !shutting_down_) {
     // Handle audio output switching on Android (involves single system
@@ -1189,7 +1652,9 @@ void AudioServer::Process_() {
     }
 
     // Do some loading.
+    event_loop()->SetActivityStep("Process_: audio loads");
     have_pending_loads_ = g_base->assets->RunPendingAudioLoads();
+    event_loop()->SetActivityStep(kProcessStep);
 
     // Keep that available-sources list filled.
     UpdateAvailableSources_();
@@ -1203,9 +1668,11 @@ void AudioServer::Process_() {
     // Update streaming sources.
     if (real_time_millisecs - last_stream_process_time_ > 100) {
       last_stream_process_time_ = real_time_millisecs;
+      event_loop()->SetActivityStep("Process_: streaming source updates");
       for (auto&& i : streaming_sources_) {
         i->Update();
       }
+      event_loop()->SetActivityStep(kProcessStep);
     }
 
     // If the app has switched active/inactive state, update our volumes (we
@@ -1410,22 +1877,7 @@ void AudioServer::ThreadSource_::UpdateAvailability() {
   // (regardless of its actual physical play state - music could be turned
   // off, stuttering, etc.). If it's non-looping, we check its play state
   // and snatch it if it's not playing.
-  bool busy;
-  if (looping_ || (is_streamed_ && streamer_.exists() && streamer_->loops())) {
-    busy = want_to_play_;
-  } else {
-    // If our context is suspended, we know nothing is playing (and we can't
-    // ask AL cuz we have no context).
-    if (g_base->audio_server->suspended_
-        || g_base->audio_server->shutting_down_) {
-      busy = false;
-    } else {
-      ALint state;
-      alGetSourcei(source_, AL_SOURCE_STATE, &state);
-      CHECK_AL_ERROR;
-      busy = (state == AL_PLAYING);
-    }
-  }
+  bool busy = HoldingLoop() ? want_to_play_ : DevicePlaying();
 
   // Ok, now if we can get a lock on the availability list, go ahead and
   // make this guy available; give him a new play id and reset his state. If
@@ -1442,7 +1894,7 @@ void AudioServer::ThreadSource_::UpdateAvailability() {
       uint32_t old_play_id = play_id();
 #endif
       // Needs to always be a 16 bit value.
-      play_count_ = (play_count_ + 1) % 30000;
+      play_count_ = (play_count_ + 1) % kPlayCountWrap;
       assert(old_play_id != play_id());
       client_source_->MakeAvailable(play_id());
     }
@@ -1450,6 +1902,31 @@ void AudioServer::ThreadSource_::UpdateAvailability() {
   client_source_->Unlock();
 
 #endif  // BA_ENABLE_AUDIO
+}
+
+auto AudioServer::ThreadSource_::HoldingLoop() const -> bool {
+#if BA_ENABLE_AUDIO
+  return looping_ || (is_streamed_ && streamer_.exists() && streamer_->loops());
+#else
+  return false;
+#endif
+}
+
+auto AudioServer::ThreadSource_::DevicePlaying() const -> bool {
+#if BA_ENABLE_AUDIO
+  // If our context is suspended, we know nothing is playing (and we can't
+  // ask AL cuz we have no context).
+  if (g_base->audio_server->suspended_
+      || g_base->audio_server->shutting_down_) {
+    return false;
+  }
+  ALint state;
+  alGetSourcei(source_, AL_SOURCE_STATE, &state);
+  CHECK_AL_ERROR;
+  return state == AL_PLAYING;
+#else
+  return false;
+#endif
 }
 
 void AudioServer::ThreadSource_::Update() {
@@ -1486,11 +1963,37 @@ void AudioServer::ThreadSource_::SetLooping(bool loop) {
 #endif
 }
 
+#if BA_ENABLE_AUDIO
+// Warn (once per asset) that a positional play was requested on a
+// pre-mixed sound; such sounds always play listener-space.
+static void WarnPreMixedPositional(SoundAsset* sound) {
+  assert(g_base->InAudioThread());
+  if (sound->pre_mixed_positional_warned()) {
+    return;
+  }
+  sound->set_pre_mixed_positional_warned(true);
+  g_core->logging->Log(
+      LogName::kBaAudio, LogLevel::kWarning,
+      "Positional play requested for pre-mixed sound '" + sound->GetName()
+          + "'; pre-mixed sounds always play listener-space. "
+            "Playing non-positionally.");
+}
+#endif  // BA_ENABLE_AUDIO
+
 void AudioServer::ThreadSource_::SetPositional(bool p) {
 #if BA_ENABLE_AUDIO
+  positional_ = p;
   if (g_base->audio_server->using_null_device_
       || g_base->audio_server->suspended_
       || g_base->audio_server->shutting_down_) {
+    return;
+  }
+  // Deny positional requests on a playing pre-mixed sound (they always
+  // play listener-space; a request gets a once-per-asset warning).
+  if (p && is_actually_playing_ && source_sound_ != nullptr
+      && source_sound_->exists() && (**source_sound_).pre_mixed()
+      && !g_core->vr_mode()) {
+    WarnPreMixedPositional(source_sound_->get());
     return;
   }
   // TODO(ericf): Don't allow setting of positional on stereo sounds - we
@@ -1554,6 +2057,7 @@ auto AudioServer::ThreadSource_::Play(const Object::Ref<SoundAsset>* sound)
 
   assert(source_sound_ == nullptr);
   source_sound_ = sound;
+  play_start_time_ = g_core->AppTimeMillisecs();
 
   if (!g_base->audio_server->using_null_device_
       && !g_base->audio_server->suspended_
@@ -1610,6 +2114,15 @@ void AudioServer::ThreadSource_::ExecPlay() {
   assert(!is_actually_playing_);
   CHECK_AL_ERROR;
 
+  // Pre-mixed sounds (authored mixes) always play listener-space
+  // regardless of channel count; a positional play request gets a
+  // once-per-asset warning and proceeds non-spatial. (Skip the warning
+  // in vr mode, where the engine itself repositions plays in space.)
+  bool pre_mixed = (**source_sound_).pre_mixed();
+  if (pre_mixed && positional_ && !g_core->vr_mode()) {
+    WarnPreMixedPositional(source_sound_->get());
+  }
+
   if (is_streamed_) {
     // Turn off looping on the source - the streamer handles looping for us.
     alSourcei(source_, AL_LOOPING, false);
@@ -1624,10 +2137,6 @@ void AudioServer::ThreadSource_::ExecPlay() {
     }
     audio_server_->streaming_sources_.push_back(this);
 
-    // Make sure stereo sounds aren't positional. This is default behavior
-    // on Mac/Win, but we enforce it for linux. (though currently linux
-    // stereo sounds play in mono... eww))
-
     bool do_normal = true;
     // In vr mode, play non-positional sounds positionally in space roughly
     // where the menu is.
@@ -1637,7 +2146,10 @@ void AudioServer::ThreadSource_::ExecPlay() {
       SetPosition(0.0f, 4.5f, -3.0f);
     }
 
-    if (do_normal) {
+    if (do_normal && (pre_mixed || !positional_)) {
+      // Streaming is a memory policy, not a spatialization one, so honor
+      // the requested positional state here just like the non-streamed
+      // path (pre-mixed sounds always play listener-space though).
       SetPositional(false);
       SetPosition(0, 0, 0);
     }
@@ -1650,10 +2162,10 @@ void AudioServer::ThreadSource_::ExecPlay() {
   } else {
     // Not streamed.
     //
-    // Make sure stereo sounds aren't positional. This is default behavior
-    // on Mac/Win, but we enforce it for linux. (though currently linux
-    // stereo sounds play in mono... eww))
-    if ((**source_sound_).format() == AL_FORMAT_STEREO16) {
+    // Make sure stereo and pre-mixed sounds aren't positional. For stereo
+    // this is default behavior on Mac/Win, but we enforce it for linux.
+    // (though currently linux stereo sounds play in mono... eww))
+    if ((**source_sound_).format() == AL_FORMAT_STEREO16 || pre_mixed) {
       SetPositional(false);
       SetPosition(0, 0, 0);
     }
@@ -1697,6 +2209,21 @@ void AudioServer::ThreadSource_::Stop() {
     want_to_play_ = false;
   }
 #endif  // BA_ENABLE_AUDIO
+}
+
+void AudioServer::ThreadSource_::Retarget(uint32_t play_count) {
+  assert(g_base->InAudioThread());
+  Stop();
+#if BA_ENABLE_AUDIO
+  // (Stop() only notes the intent while we're suspended; whatever the
+  // case, the sound we were playing is no longer ours to hold.)
+  if (source_sound_) {
+    g_base->audio_server->AddSoundRefDelete(source_sound_);
+    source_sound_ = nullptr;
+  }
+#endif
+  Reset();
+  play_count_ = play_count;
 }
 
 void AudioServer::ThreadSource_::ExecStop() {

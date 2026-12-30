@@ -39,6 +39,10 @@ auto NodeAttributeUnbound::GetNodeAttributeTypeName(NodeAttributeType t)
       return "material-array";
     case NodeAttributeType::kTexture:
       return "texture";
+    case NodeAttributeType::kSpazDef:
+      return "spaz-def";
+    case NodeAttributeType::kDepiction:
+      return "depiction";
     case NodeAttributeType::kTextureArray:
       return "texture-array";
     case NodeAttributeType::kSound:
@@ -70,13 +74,33 @@ NodeAttributeUnbound::NodeAttributeUnbound(NodeType* node_type,
       flags_(flags) {
   assert(node_type);
   node_type->attributes_by_name_[name_] = this;
-  index_ = static_cast<int>(node_type->attributes_by_index_.size());
-  node_type->attributes_by_index_.push_back(this);
+  if (flags_ & kNodeAttributeFlagLateIndex) {
+    // Wire index gets assigned in NodeType::FinalizeAttrIndices(),
+    // after any subclass attrs have registered; -1 until then.
+    index_ = -1;
+    node_type->late_index_attrs_.push_back(this);
+  } else {
+    index_ = static_cast<int>(node_type->attributes_by_index_.size());
+    node_type->attributes_by_index_.push_back(this);
+  }
 }
 
 void NodeAttributeUnbound::NotReadableError(Node* node) {
   throw Exception("Attribute '" + name() + "' on " + node->type()->name()
                   + " node is not readable");
+}
+
+void NodeAttributeUnbound::CheckStreamProtocol(int protocol) const {
+  if (protocol < min_protocol_) {
+    throw Exception(
+        "Attribute '" + name_ + "' on " + node_type_->name()
+            + " nodes needs host protocol " + std::to_string(min_protocol_)
+            + " or newer; this session is hosted at "
+            + std::to_string(protocol)
+            + " (see the 'SceneV1 Host Protocol' config value, or a"
+              " server's protocol_version setting).",
+        PyExcType::kValue);
+  }
 }
 
 void NodeAttributeUnbound::NotWritableError(Node* node) {
@@ -207,6 +231,24 @@ auto NodeAttributeUnbound::GetAsTexture(Node* node) -> SceneTexture* {
 void NodeAttributeUnbound::Set(Node* node, SceneTexture* value) {
   throw Exception("Can't set attr '" + name() + "' on node type '"
                   + node_type()->name() + "' as a texture.");
+}
+
+auto NodeAttributeUnbound::GetAsSpazDef(Node* node) -> SpazDef* {
+  throw Exception("Can't get attr '" + name() + "' on node type '"
+                  + node_type()->name() + "' as a spaz-def.");
+}
+void NodeAttributeUnbound::Set(Node* node, SpazDef* value) {
+  throw Exception("Can't set attr '" + name() + "' on node type '"
+                  + node_type()->name() + "' as a spaz-def.");
+}
+
+auto NodeAttributeUnbound::GetAsDepiction(Node* node) -> SceneDepiction* {
+  throw Exception("Can't get attr '" + name() + "' on node type '"
+                  + node_type()->name() + "' as a depiction.");
+}
+void NodeAttributeUnbound::Set(Node* node, SceneDepiction* value) {
+  throw Exception("Can't set attr '" + name() + "' on node type '"
+                  + node_type()->name() + "' as a depiction.");
 }
 
 auto NodeAttributeUnbound::GetAsTextures(Node* node)
