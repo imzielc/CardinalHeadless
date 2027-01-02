@@ -91,13 +91,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tags=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
-          last=$(echo "$tags" | grep -E '^v[0-9]+$' | tr -d v | sort -n | tail -n 1)
-          next="v$(( ${last:-0} + 1 ))"
+          version=$(python3 - <<'EOF'
+          import pathlib, re
+          text = pathlib.Path('src/assets/ba_data/python/baenv.py').read_text(encoding='utf-8')
+          m = re.search(r"""^TARGET_BALLISTICA_VERSION\s*=\s*['"]([^'"]+)['"]""", text, re.M)
+          assert m, 'TARGET_BALLISTICA_VERSION not found in baenv.py'
+          print(m.group(1))
+          EOF
+          )
+          tag="v${version}"
 
           git log -1 --format='%B%n%nCommit: %H%nAuthor: %an' > notes.md
+          echo "Updated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> notes.md
 
-          gh release create "$next" headless-linux-*.tar.gz \
-            --target "$GITHUB_SHA" \
-            --title "$next" \
-            --notes-file notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" headless-linux-*.tar.gz --clobber
+            gh release edit "$tag" \
+              --title "$tag" \
+              --notes-file notes.md \
+              --target "$GITHUB_SHA"
+          else
+            gh release create "$tag" headless-linux-*.tar.gz \
+              --target "$GITHUB_SHA" \
+              --title "$tag" \
+              --notes-file notes.md
+          fi
