@@ -54,11 +54,17 @@ jobs:
 
       - name: Rename binary, make executable, package
         run: |
-          cd build/cmake/server-release/staged
-          mv dist/ballisticakit_headless dist/bombsquad_headless_${{ matrix.arch }}
-          chmod +x dist/bombsquad_headless_${{ matrix.arch }}
-          # tar keeps the executable bit
-          tar -czf "$GITHUB_WORKSPACE/headless-linux-${{ matrix.arch }}.tar.gz" .
+          BIN_NAME="bombsquad_headless_${{ matrix.arch }}"
+          SRC="build/cmake/server-release/staged/dist/ballisticakit_headless"
+          PKG_DIR="$(mktemp -d)"
+
+          # Dereference symlink so the archive contains the real binary, not a link.
+          cp -L "$SRC" "$PKG_DIR/$BIN_NAME"
+          chmod +x "$PKG_DIR/$BIN_NAME"
+
+          # Package only the single executable binary (no other staged files).
+          tar -czf "$GITHUB_WORKSPACE/headless-linux-${{ matrix.arch }}.tar.gz" -C "$PKG_DIR" "$BIN_NAME"
+          rm -rf "$PKG_DIR"
 
       - name: Hand over to the release job
         uses: actions/upload-artifact@v7
